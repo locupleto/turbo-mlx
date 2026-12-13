@@ -20,12 +20,27 @@ public struct FamilyRequest {
     public var fps: Double?
     /// LTX-2.5: the model picks the length the prompt describes, `frames` being the longest.
     public var autoDuration = false
-    /// The pictures an image is edited from, in order: FLUX.2 Klein and Qwen-Image Edit read them
-    /// all, the other families the first (`imagePath`).
+    /// The pictures an image is edited from, in order: FLUX.2 Klein, Qwen-Image Edit, FLUX 3 and Ideogram
+    /// read them all, the other families the first (`imagePath`).
     public var imagePaths: [String]
     public var imagePath: String? { imagePaths.first }
     /// LTX: the picture a clip ends on (its last frame), with or without `imagePath` to start from.
     public var lastImagePath: String?
+    /// LTX: the pictures a clip passes through between its first and its last frame, each at a
+    /// pixel frame (`LTXKeyframes.resolved` settles them on the clip's length).
+    public var keyframes: [KeyframeSpec] = []
+    /// LTX: an IC-LoRA's reference clip and the passes made with it ("none": one, at full size;
+    /// "plain" or "lora": a second one, without or with the LoRAs); a part of a clip made again; a
+    /// clip continued; the motion's speed (1: real time).
+    public var referenceVideo: ReferenceVideoSpec?
+    public var secondPass = "none"
+    public var retake: RetakeSpec?
+    public var extend: ExtendSpec?
+    public var speed: Double?
+    /// Image to image (Z-Image, Qwen-Image, FLUX.2 Klein): how much of `imagePath` the image keeps,
+    /// mflux's `image_strength`; the loop starts from the picture rather than from noise alone
+    /// (`ImageToImage`). Nil, an image from the prompt alone, or Klein's edit of the pictures.
+    public var imageStrength: Double?
     /// Upscalers: the factor the picture's shorter side is scaled by, the softening before (0–1).
     public var upscale: Double?
     public var softness: Double?
@@ -120,7 +135,7 @@ extension PreviewingFamilyModel {
 /// Loads the model a spec names, by family.
 public enum FamilyLoader {
     /// Families this engine implements, as the app names them.
-    public static let families = ["flux2-klein", "flux3-klein", "moss-image", "z-image-turbo", "qwen-image", "qwen-image-edit", "ming", "sensenova", "ltx-2", "ltx-2.5", "seedvr2", "idol", "minimax-music3", "moss-soundeffect"]
+    public static let families = ["flux2-klein", "flux3-klein", "moss-image", "ideogram-4.6", "z-image-turbo", "qwen-image", "qwen-image-edit", "ming", "sensenova", "ltx-2", "ltx-2.5", "seedvr2", "idol", "minimax-music3", "moss-soundeffect"]
 
     public static func load(_ spec: ModelSpec, loadTokenizer: Bool = true) throws -> FamilyModel {
         let root = URL(fileURLWithPath: spec.path)
@@ -133,6 +148,8 @@ public enum FamilyLoader {
                                   loadTokenizer: loadTokenizer)
         case "moss-image":
             return try MossImageModel(modelPath: root, quantize: spec.quantize, loadTokenizer: loadTokenizer)
+        case "ideogram-4.6":
+            return try IdeogramModel(modelPath: root, quantize: spec.quantize, loadTokenizer: loadTokenizer)
         case "z-image-turbo":
             return try ZImageModel(modelPath: root, config: .turbo, loadTokenizer: loadTokenizer)
         case "qwen-image":

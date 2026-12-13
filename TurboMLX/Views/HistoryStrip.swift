@@ -16,13 +16,24 @@ struct HistoryStrip: View {
 
     private let thumbnailHeight: CGFloat = 92
     private let rowPadding: CGFloat = 10
+    /// A thumbnail with the number under it.
+    private var tileHeight: CGFloat { thumbnailHeight + NumberBadge.space }
+    /// What a scroll bar that is always shown (System Settings › Appearance, or a mouse) takes under
+    /// the row: the strip grows by it, or it would cover the numbers.
+    @State private var scrollBarHeight = Self.currentScrollBarHeight
+
+    private static var currentScrollBarHeight: CGFloat {
+        NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+    }
 
     var body: some View {
         @Bindable var app = app
+        let arranged = app.arrangedHistory
+        let filter = app.historyFilter
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text("History").font(.headline)
-                Text("\(app.history.items.count)")
+                Text(filter.isActive ? "\(arranged.count) of \(app.history.items.count)" : "\(app.history.items.count)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Menu {
@@ -42,6 +53,22 @@ struct HistoryStrip: View {
                 .padding(.leading, 6)
                 .help("By date, the newest on the right, or in your own order: drag the images and clips where you want them")
                 Spacer()
+                // Still there once a filtered history is emptied, so the filter can be turned off. On
+                // the right, so they stay put while the count beside History changes with the filter.
+                if !app.history.items.isEmpty || filter.isActive {
+                    SearchField(text: $app.historyFilter.search, prompt: "Search",
+                                help: "Find items by their prompt, negative prompt, lyrics, LoRA or model, or by their number, as #3. Escape clears it.")
+                        .frame(width: 160)
+                    Toggle(isOn: $app.historyFilter.favoritesOnly) {
+                        Label("Favorites Only", systemImage: filter.favoritesOnly ? "star.fill" : "star")
+                            .foregroundStyle(filter.favoritesOnly ? AnyShapeStyle(Color.yellow) : AnyShapeStyle(.secondary))
+                    }
+                    .toggleStyle(.button)
+                    .buttonStyle(.borderless)
+                    .labelStyle(.iconOnly)
+                    .help(filter.favoritesOnly ? "Show the whole history" : "Show only your favorites")
+                    .padding(.trailing, 6)
+                }
                 Menu {
                     Button("Show Folder in Finder") {
                         NSWorkspace.shared.open(HistoryStore.directory)
@@ -50,7 +77,7 @@ struct HistoryStrip: View {
                         .disabled(!app.isBusy)
                     Divider()
                     Button("Clear History…", role: .destructive) { confirmsClear = true }
-                        .disabled(app.history.items.isEmpty)
+                        .disabled(app.clearableHistory.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -60,6 +87,7 @@ struct HistoryStrip: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 8)
+            .padding(.bottom, 4)
 
             let isEmpty = app.history.items.isEmpty && app.pendingJobs.isEmpty
             // The "+" outside the scroll view, so it is always there: back to the next generation
@@ -68,20 +96,27 @@ struct HistoryStrip: View {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal) {
                         LazyHStack(spacing: 8) {
-                            ForEach(app.arrangedHistory) { item in
-                                HistoryThumbnail(item: item, height: thumbnailHeight, isSelected: app.isSelected(item))
-                                    .id(item.id)
+                            // The running job next to the images it will join, then the queue. One
+                            // list for all: a job and the item it becomes have the same id, and in
+                            // two lists the lazy stack kept the job's tile once it was done.
+                            ForEach(arranged.map(StripEntry.item) + app.pendingJobs.map(StripEntry.job)) { entry in
+                                StripTile(entry: entry, height: thumbnailHeight)
+                                    .id(entry.id)
                             }
-                            // The running job next to the images it will join, then the queue.
-                            ForEach(app.pendingJobs) { job in
-                                JobThumbnail(job: job, height: thumbnailHeight, isSelected: app.isSelected(job))
-                                    .id(job.id)
+                            if arranged.isEmpty, filter.isActive, !app.history.items.isEmpty {
+                                Text(filter.search.isEmpty ? "No favorites yet: click the star under an item, or press ⌘D."
+                                     : filter.favoritesOnly ? "None of your favorites match “\(filter.search)”."
+                                     : "Nothing in the history matches “\(filter.search)”.")
+                                    .font(.callout)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .frame(height: tileHeight)
                             }
                             if isEmpty {
                                 Text("Generated images will appear here.")
                                     .font(.callout)
                                     .foregroundStyle(.tertiary)
-                                    .frame(height: thumbnailHeight)
+                                    .frame(height: tileHeight)
                             }
                         }
                         .padding(.leading, 14)
@@ -90,7 +125,7 @@ struct HistoryStrip: View {
                         // Only the vertical, which scrolling leaves alone.
                         .onGeometryChange(for: CGFloat.self) { proxy in
                             let row = proxy.frame(in: .named("HistoryStrip"))
-                            return row.minY + (row.height - thumbnailHeight) / 2 - rowPadding
+                            return row.minY + (row.height - tileHeight) / 2 - rowPadding
                         } action: {
                             rowOffset = $0
                         }
@@ -107,9 +142,19 @@ struct HistoryStrip: View {
                         guard new > old else { return }
                         withAnimation(.snappy) { position.scrollTo(edge: .trailing) }
                     }
+                    // A new search, or Favorites Only: to the item on show if the strip has it (so it is
+                    // in view among the others once the search is cleared), to the newest otherwise.
+                    .onChange(of: filter) {
+                        if let id = app.displayedItem?.id, app.arrangedHistory.contains(where: { $0.id == id }) {
+                            proxy.scrollTo(id, anchor: .center)
+                        } else {
+                            position.scrollTo(edge: .trailing)
+                        }
+                    }
                 }
                 if !isEmpty {
                     NewTile(height: thumbnailHeight)
+                        .padding(.bottom, NumberBadge.space)
                         .padding(.trailing, 14)
                         .padding(.vertical, rowPadding)
                         .offset(y: rowOffset)
@@ -117,17 +162,82 @@ struct HistoryStrip: View {
             }
             .coordinateSpace(.named("HistoryStrip"))
         }
-        .frame(height: thumbnailHeight + 48)
+        .frame(height: tileHeight + 52 + scrollBarHeight)
+        .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
+            scrollBarHeight = Self.currentScrollBarHeight
+        }
         .background(.background)
-        .confirmationDialog(
-            "Clear the history?",
-            isPresented: $confirmsClear
-        ) {
-            Button("Move \(app.history.items.count) Images to the Trash", role: .destructive) {
-                app.clearHistory()
-            }
+        .clearHistoryDialog(isPresented: $confirmsClear)
+    }
+}
+
+extension View {
+    /// Asks before Clear History, from the strip and from Settings › History.
+    func clearHistoryDialog(isPresented: Binding<Bool>) -> some View {
+        modifier(ClearHistoryDialog(isPresented: isPresented))
+    }
+}
+
+private struct ClearHistoryDialog: ViewModifier {
+    @Environment(AppModel.self) private var app
+    @Binding var isPresented: Bool
+
+    func body(content: Content) -> some View {
+        let count = app.clearableHistory.count
+        let keeps = app.history.items.count > count
+        content.confirmationDialog("Clear the history?", isPresented: $isPresented) {
+            Button("Move \(count) \(count == 1 ? "Item" : "Items") to the Trash", role: .destructive) { app.clearHistory() }
         } message: {
-            Text("The images go to the Trash, so you can still recover them from Finder.")
+            Text((keeps ? "Your favorites stay in the history. " : "") + "What goes to the Trash can still be recovered from Finder.")
+        }
+    }
+}
+
+/// AppKit's search field, small: SwiftUI has one only in a toolbar. Its magnifying glass, the button
+/// that clears it, and Escape, which clears it too.
+private struct SearchField: NSViewRepresentable {
+    @Binding var text: String
+    let prompt: String
+    let help: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.controlSize = .small
+        field.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        field.placeholderString = prompt
+        field.setAccessibilityLabel(prompt)
+        field.delegate = context.coordinator
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.search)
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.text = $text
+        if field.stringValue != text { field.stringValue = text }
+        field.toolTip = help
+    }
+
+    /// Every key filters at once, and so do Escape and the clear button: the field tells of each
+    /// change as it happens, where its action comes a moment later and an update of the strip in
+    /// between would put the older text back. The action is for VoiceOver: pressed by it, the clear
+    /// button of a field without the keyboard tells in no other way.
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var text: Binding<String>
+
+        init(text: Binding<String>) {
+            self.text = text
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSSearchField else { return }
+            search(field)
+        }
+
+        @objc func search(_ field: NSSearchField) {
+            if text.wrappedValue != field.stringValue { text.wrappedValue = field.stringValue }
         }
     }
 }
@@ -168,6 +278,76 @@ private struct NewTile: View {
     }
 }
 
+/// What the strip shows: an item of the history, or a job that will be one, with the same id.
+private enum StripEntry: Identifiable {
+    case item(HistoryItem)
+    case job(GenerationJob)
+
+    var id: UUID {
+        switch self {
+        case .item(let item): item.id
+        case .job(let job): job.id
+        }
+    }
+}
+
+private struct StripTile: View {
+    @Environment(AppModel.self) private var app
+    let entry: StripEntry
+    let height: CGFloat
+
+    var body: some View {
+        switch entry {
+        case .item(let item): HistoryThumbnail(item: item, height: height, isSelected: app.isSelected(item))
+        case .job(let job): JobThumbnail(job: job, height: height, isSelected: app.isSelected(job))
+        }
+    }
+}
+
+/// An item's number under its thumbnail, beside its star: how the user names it to an agent
+/// ("image 3"). It stays the item's whatever the order of the strip (`HistoryStore.numbers`).
+private struct NumberBadge: View {
+    /// What it takes under a thumbnail, the gap above it included.
+    static let space: CGFloat = 20
+
+    let number: Int
+    let isSelected: Bool
+
+    var body: some View {
+        Text(verbatim: "\(number)")
+            .font(.caption2.weight(isSelected ? .semibold : .regular).monospacedDigit())
+            .foregroundStyle(isSelected ? AnyShapeStyle(.background) : AnyShapeStyle(.secondary))
+            .padding(.horizontal, 6)
+            .frame(minWidth: 18, minHeight: 15, maxHeight: 15)
+            .background(isSelected ? AnyShapeStyle(Color.active) : AnyShapeStyle(.quaternary), in: Capsule())
+            .accessibilityLabel("Number \(number)")
+    }
+}
+
+/// An item's star, on the left of its number: a click makes it a favorite, yellow from then on, or
+/// takes it off. Under the pointer it fills, faintly, to show that it can be clicked.
+private struct FavoriteButton: View {
+    @Environment(AppModel.self) private var app
+    let item: HistoryItem
+    @State private var isHovered = false
+
+    var body: some View {
+        Button { app.toggleFavorite(item) } label: {
+            Image(systemName: item.isFavorite || isHovered ? "star.fill" : "star")
+                .font(.caption)
+                .foregroundStyle(item.isFavorite ? AnyShapeStyle(Color.yellow) : AnyShapeStyle(.secondary.opacity(isHovered ? 0.7 : 1)))
+                // Room around it, easier to click.
+                .padding(4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .onHover { isHovered = $0 }
+        .frame(height: 15)
+        .help(item.isFavorite ? "Remove the \(item.noun) from your favorites (⌘D)" : "Add the \(item.noun) to your favorites (⌘D)")
+        .accessibilityLabel(item.isFavorite ? "Remove from Favorites" : "Add to Favorites")
+    }
+}
+
 private func thumbnailWidth(for size: PixelSize, height: CGFloat) -> CGFloat {
     // A 3D object has no size: its still is square.
     guard size.width > 0, size.height > 0 else { return height }
@@ -184,53 +364,61 @@ private struct HistoryThumbnail: View {
 
     var body: some View {
         let url = app.url(for: item)
-        FileImage(url: app.posterURL(for: item), maxPixelSize: 320)
-            .aspectRatio(contentMode: .fill)
-            .frame(width: thumbnailWidth(for: item.size, height: height), height: height)
-            .background {
-                if item.request.transparentBackground { Checkerboard(squareSize: 6) }
-            }
-            .overlay(alignment: .bottomLeading) {
-                if item.kind == .video || item.kind == .audio {
-                    Image(systemName: item.isSoundEffect ? "waveform" : item.kind == .audio ? "music.note" : "play.fill")
-                        .font(.caption2)
-                        .padding(4)
-                        .background(.black.opacity(0.5), in: Circle())
-                        .foregroundStyle(.white)
-                        .padding(5)
+        let number = app.history.number(of: item)
+        VStack(spacing: 0) {
+            FileImage(url: app.posterURL(for: item), maxPixelSize: 320)
+                .aspectRatio(contentMode: .fill)
+                .frame(width: thumbnailWidth(for: item.size, height: height), height: height)
+                .background {
+                    if item.request.transparentBackground { Checkerboard(squareSize: 6) }
                 }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(isSelected ? Color.active : Color.primary.opacity(0.1), lineWidth: isSelected ? 3 : 1)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { app.select(item, undoManager: undoManager) }
-            .onHover { inside in
-                // While the button is down the item under the pointer is the one being dragged:
-                // leaving it, or passing over the others, must not change which one moves.
-                guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
-                if inside {
-                    app.pointedHistoryItem = item.id
-                } else if app.pointedHistoryItem == item.id {
-                    app.pointedHistoryItem = nil
+                .overlay(alignment: .bottomLeading) {
+                    if item.kind == .video || item.kind == .audio {
+                        Image(systemName: item.isSoundEffect ? "waveform" : item.kind == .audio ? "music.note" : "play.fill")
+                            .font(.caption2)
+                            .padding(4)
+                            .background(.black.opacity(0.5), in: Circle())
+                            .foregroundStyle(.white)
+                            .padding(5)
+                    }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(isSelected ? Color.active : Color.primary.opacity(0.1), lineWidth: isSelected ? 3 : 1)
+                }
+            HStack(spacing: 1) {
+                FavoriteButton(item: item)
+                if let number { NumberBadge(number: number, isSelected: isSelected) }
             }
-            // The file, for Finder, other apps and the reference image; and the item itself, which
-            // only this strip reads, to move it.
-            .onDrag {
+            .frame(height: NumberBadge.space, alignment: .bottom)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { app.select(item, undoManager: undoManager) }
+        .onHover { inside in
+            // While the button is down the item under the pointer is the one being dragged:
+            // leaving it, or passing over the others, must not change which one moves.
+            guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
+            if inside {
                 app.pointedHistoryItem = item.id
-                let provider = NSItemProvider(contentsOf: url) ?? NSItemProvider()
-                provider.registerDataRepresentation(for: .historyItem, visibility: .all) { completion in
-                    completion(Data(item.id.uuidString.utf8), nil)
-                    return nil
-                }
-                return provider
+            } else if app.pointedHistoryItem == item.id {
+                app.pointedHistoryItem = nil
             }
-            .onDrop(of: [.historyItem], delegate: HistoryMoveDelegate(target: item.id, app: app))
-            .contextMenu { HistoryItemMenu(item: item) }
-            .help(item.caption)
+        }
+        // The file, for Finder, other apps and the reference image; and the item itself, which
+        // only this strip reads, to move it.
+        .onDrag {
+            app.pointedHistoryItem = item.id
+            let provider = NSItemProvider(contentsOf: url) ?? NSItemProvider()
+            provider.registerDataRepresentation(for: .historyItem, visibility: .all) { completion in
+                completion(Data(item.id.uuidString.utf8), nil)
+                return nil
+            }
+            return provider
+        }
+        .onDrop(of: [.historyItem], delegate: HistoryMoveDelegate(target: item.id, app: app))
+        .contextMenu { HistoryItemMenu(item: item) }
+        .help(number.map { "\($0) · \(item.caption)" } ?? item.caption)
     }
 }
 
@@ -332,6 +520,8 @@ private struct JobThumbnail: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // Its number comes with its file.
+        .padding(.bottom, NumberBadge.space)
         .contextMenu {
             Button(job.phase == .queued ? "Remove from Queue" : "Stop") { app.cancel(job) }
         }

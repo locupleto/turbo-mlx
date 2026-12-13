@@ -42,6 +42,8 @@ struct OutputPanel: View {
         // Space plays or pauses a clip or a song, and does nothing else: no Quick Look on an image,
         // and no beep for a key nobody took.
         .onKeyPress(.space) {
+            // A space typed in the history's search field is the field's.
+            if NSApp.keyWindow?.firstResponder is NSText { return .ignored }
             if app.displayedItem?.kind == .video { clip.togglePlayback() }
             if app.displayedItem?.kind == .audio { song.toggle() }
             return .handled
@@ -103,6 +105,25 @@ struct OutputPanel: View {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             let item = app.displayedItem
+            let isFavorite = item?.isFavorite == true
+            Button {
+                if let item { app.toggleFavorite(item) }
+            } label: {
+                Label {
+                    Text(isFavorite ? "Remove from Favorites" : "Add to Favorites")
+                } icon: {
+                    // Only the yellow is ours: the outline keeps the toolbar's color, dimmed with nothing to star.
+                    if isFavorite {
+                        Image(systemName: "star.fill").foregroundStyle(.yellow)
+                    } else {
+                        Image(systemName: "star")
+                    }
+                }
+            }
+            .help(isFavorite ? "Remove the \(item?.noun ?? MediaKind.image.noun) from your favorites (⌘D)"
+                  : "Add the \(item?.noun ?? MediaKind.image.noun) to your favorites (⌘D)")
+            .disabled(item == nil)
+
             Button {
                 if let item { NSPasteboard.general.copyItem(item, at: app.url(for: item)) }
             } label: {
@@ -350,19 +371,31 @@ private struct ImageStage: View {
 
     @State private var zoom = ImageZoom()
     @State private var isHovering = false
+    /// Shows the picture the image was made from left of a divider. It goes off with the stage:
+    /// each image has a new one, and a live generation or the draft takes its place.
+    @State private var isComparing = false
 
     var body: some View {
+        let original = self.original
         ZoomableImage(
             url: app.url(for: item),
             size: item.size,
             showsCheckerboard: item.request.transparentBackground,
             zoom: zoom,
+            original: isComparing ? original : nil,
+            originalFit: item.request.referenceFit,
             onMouseDown: onClick
         )
         .contextMenu { HistoryItemMenu(item: item) }
+        .overlay(alignment: .top) {
+            if isComparing, original != nil {
+                ComparisonLabels()
+                    .padding(12)
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
-            let showsControls = isHovering || zoom.isZoomedIn
-            ZoomControls(zoom: zoom)
+            let showsControls = isHovering || zoom.isZoomedIn || isComparing
+            ZoomControls(zoom: zoom, comparison: original == nil ? nil : $isComparing)
                 .padding(12)
                 .opacity(showsControls ? 1 : 0)
                 .allowsHitTesting(showsControls)
@@ -370,6 +403,15 @@ private struct ImageStage: View {
         }
         .onHover { isHovering = $0 }
         .focusedSceneValue(\.imageZoom, zoom)
+        .focusedSceneValue(\.imageComparison, original == nil ? nil : $isComparing)
+    }
+
+    /// The picture the image was made from, the first when there were several, while its file is
+    /// still in the references folder; nil for an image made from a prompt alone.
+    private var original: URL? {
+        guard item.kind == .image, let name = item.request.referenceImage else { return nil }
+        let url = HistoryStore.referenceURL(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 }
 
@@ -397,7 +439,7 @@ private struct ItemInfoBar: View {
                                 .foregroundStyle(.secondary)
                         }
                         if let loras = item.request.loras, !loras.isEmpty {
-                            Text("LoRA: " + loras.map { "\($0.name) \($0.scaleLabel)" }.joined(separator: ", "))
+                            Text((loras.count > 1 ? "LoRAs: " : "LoRA: ") + zip(app.loraNames(of: item), loras).map { "\($0) \($1.scaleLabel)" }.joined(separator: ", "))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -436,9 +478,19 @@ private struct ItemInfoBar: View {
                                      help: "\(frames) frames at \(fps) fps")
                     }
                     if item.request.upscale == nil {
-                        if item.request.referenceImage != nil {
+                        let drawThings = LocalApp.drawThings.owns(item.modelID)
+                        let pictures = item.request.referenceImages.count
+                        if pictures > 1 {
+                            MetadataChip(systemImage: "photo.stack", text: "From \(pictures) images", help: "Made from \(pictures) reference images")
+                        } else if let kept = item.request.imageStrength, pictures == 1 {
+                            // Image to image: how much of the picture could change, as it was asked.
+                            MetadataChip(systemImage: "photo", text: "From an image, \(Int(((1 - kept) * 100).rounded()))% changed",
+                                         help: "Started from a reference image, keeping \(Int((kept * 100).rounded()))% of it (image strength \(kept.formatted()))")
+                        } else if pictures == 1 {
                             MetadataChip(systemImage: "photo", text: "From an image",
-                                         help: item.kind == .video ? "The clip started from a reference image" : "Made from a reference image")
+                                         help: item.kind == .video ? "The clip started from a reference image"
+                                             : item.request.strength.map { "Made from a reference image, Strength \($0.formatted(.number.precision(.fractionLength(2))))" }
+                                             ?? "Made from a reference image")
                         }
                         if item.request.lastFrameImage != nil {
                             MetadataChip(systemImage: "photo", text: "To an image", help: "The clip ended on a reference image")
@@ -447,8 +499,11 @@ private struct ItemInfoBar: View {
                             MetadataChip(systemImage: "sparkles", text: "Quality",
                                          help: "The full model with guidance (CFG \(Format.guidance(item.request.guidance))) and a negative prompt")
                         }
-                        MetadataChip(systemImage: "stairs", text: "\(item.request.steps) steps")
-                        if item.kind != .video, item.kind != .audio || item.request.lyrics == nil {
+                        // Draw Things over HTTP, its steps left as set there: not known here.
+                        MetadataChip(systemImage: "stairs", text: item.request.steps > 0 ? "\(item.request.steps) steps" : "Default steps",
+                                     help: drawThings ? "Made in Draw Things" + (item.request.steps > 0 ? "" : ", with the steps set there") : nil)
+                        // Nor its guidance.
+                        if !drawThings, item.kind != .video, item.kind != .audio || item.request.lyrics == nil {
                             MetadataChip(systemImage: "dial.medium", text: "CFG \(Format.guidance(item.request.guidance))")
                         }
                     }
@@ -514,13 +569,22 @@ struct HistoryItemMenu: View {
     var body: some View {
         if let selected = app.selectedModel, selected.family.takesReferenceImage, !selected.family.isUpscaler, item.kind != .model3D,
            item.kind != .audio {
-            Button(selected.family.takesLastFrame ? "Use as First Frame" : "Use as Reference Image") { app.useAsReference(item) }
+            Button(selected.family.takesLastFrame ? "Use as First Frame"
+                   : app.settings.startsFromImage(for: selected.family) ? "Use as Starting Image" : "Use as Reference Image") {
+                app.useAsReference(item)
+            }
             if selected.family.takesLastFrame {
                 Button("Use as Last Frame") { app.useAsReference(item, lastFrame: true) }
             }
         }
         if item.kind == .image, app.upscaler != nil {
             Button("Upscale…") { app.upscale(item, undoManager: undoManager) }
+        }
+        // Describe Image: a prompt that describes the picture takes the prompt's place, for the models that make
+        // pictures from one (a song's or a sound's prompt describes what is heard).
+        if item.kind == .image || item.kind == .video, let family = app.selectedModel?.family, family.takesPrompt, family.media != .audio {
+            Button(item.kind == .image ? "Describe Image" : "Describe First Frame") { app.describe(item, undoManager: undoManager) }
+                .disabled(app.promptWriter.isWriting)
         }
         if !item.prompt.isEmpty {
             Button("Copy Prompt") {
@@ -534,6 +598,7 @@ struct HistoryItemMenu: View {
         Button(Self.openTitle(for: url)) { NSWorkspace.shared.open(url) }
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([app.url(for: item)]) }
         Divider()
+        Button(item.isFavorite ? "Remove from Favorites" : "Add to Favorites") { app.toggleFavorite(item) }
         Button("Move to Trash", role: .destructive) { app.delete([item]) }
     }
 
@@ -798,7 +863,7 @@ private struct JobView: View {
     /// A queued job's turn, as the Generate button counts it.
     private var turn: String {
         switch app.pendingJobs.firstIndex(where: { $0 === job }) ?? 0 {
-        case 0: "Starts when the engine is ready"
+        case 0: app.waitsForTool ? "Starts when turbo, in the Terminal, is done" : "Starts when the engine is ready"
         case 1: "Starts when the one in progress is done"
         case let ahead: "Starts after the \(ahead) ahead of it"
         }

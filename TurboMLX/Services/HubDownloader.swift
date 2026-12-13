@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Downloads a Hugging Face repository into the hub cache, in the layout `huggingface_hub` uses:
@@ -28,6 +29,7 @@ nonisolated final class HubDownloader: Sendable {
         case revisionGone(String, revision: String)
         case malformedListing
         case truncated(String, expected: Int64, got: Int64)
+        case checksumMismatch(String)
 
         var errorDescription: String? {
             switch self {
@@ -46,6 +48,8 @@ nonisolated final class HubDownloader: Sendable {
                 "Hugging Face returned an unexpected file listing."
             case .truncated(let path, let expected, let got):
                 "\(path) is incomplete: \(got) of \(expected) bytes. The download resumes next time."
+            case .checksumMismatch(let path):
+                "\(path) does not match its checksum on Hugging Face and was deleted. Download again."
             }
         }
     }
@@ -118,7 +122,7 @@ nonisolated final class HubDownloader: Sendable {
             _ = try await json(from: "https://huggingface.co/api/models/\(repo)")
             throw DownloadError.revisionGone(repo, revision: revision)
         }
-        guard let commit = info["sha"] as? String else { throw DownloadError.malformedListing }
+        guard let commit = info["sha"] as? String, Self.isHexID(commit) else { throw DownloadError.malformedListing }
         let regexes = patterns.map(Self.regex(fnmatch:))
         var files: [RemoteFile] = []
         var page: String? = "https://huggingface.co/api/models/\(repo)/tree/\(commit)?recursive=true"
@@ -131,6 +135,10 @@ nonisolated final class HubDownloader: Sendable {
                 let lfs = entry["lfs"] as? [String: Any]
                 let size = ((lfs?["size"] as? NSNumber) ?? (entry["size"] as? NSNumber))?.int64Value ?? 0
                 guard let etag = (lfs?["oid"] as? String) ?? (entry["oid"] as? String) else { continue }
+                // A gated repository's ids are asterisks until the account has accepted its terms.
+                if !etag.isEmpty, etag.allSatisfy({ $0 == "*" }) { throw DownloadError.http(token == nil ? 401 : 403, repo) }
+                // Both end up in local paths: refuse anything that could leave the repository's folder.
+                guard Self.isSafeRelativePath(path), Self.isHexID(etag) else { throw DownloadError.malformedListing }
                 files.append(RemoteFile(path: path, size: size, etag: etag))
             }
             page = next
@@ -152,6 +160,12 @@ nonisolated final class HubDownloader: Sendable {
             if let close = match.firstIndex(of: ">") {
                 next = String(match[match.index(after: match.startIndex)..<close])
             }
+            // The next page gets the token too: follow it only on the hub itself.
+            if let next {
+                guard let url = URL(string: next), url.scheme == "https", url.host() == "huggingface.co" else {
+                    throw DownloadError.malformedListing
+                }
+            }
         }
         return (entries, next)
     }
@@ -163,6 +177,17 @@ nonisolated final class HubDownloader: Sendable {
             throw DownloadError.malformedListing
         }
         return object
+    }
+
+    /// A git commit or blob id (40 hex digits) or an LFS sha256 (64).
+    static func isHexID(_ id: String) -> Bool {
+        (id.count == 40 || id.count == 64) && id.allSatisfy(\.isHexDigit)
+    }
+
+    /// A path inside the snapshot: relative, without empty, `.` or `..` components.
+    static func isSafeRelativePath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0") else { return false }
+        return path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { $0 != "" && $0 != "." && $0 != ".." }
     }
 
     /// Python's fnmatch as a regular expression: `*` (and `**`) match anything, `?` one character.
@@ -236,8 +261,15 @@ nonisolated final class HubDownloader: Sendable {
         let destination = blobs.appending(path: file.etag)
         let partial = blobs.appending(path: file.etag + ".incomplete")
         var offset = Int64((try? partial.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        if offset == file.size, offset > 0, try Self.matchesChecksum(partial, etag: file.etag, size: file.size) {
+            // Everything arrived last time, but the app was closed while it checked the file.
+            counter.add(offset)
+            if fileManager.fileExists(atPath: destination.path) { try fileManager.removeItem(at: destination) }
+            try fileManager.moveItem(at: partial, to: destination)
+            return
+        }
         if offset >= file.size {
-            // Everything arrived last time but the file was not renamed: fetch it again cleanly.
+            // Not the file the hub names: fetch it again cleanly.
             offset = 0
             try? fileManager.removeItem(at: partial)
         }
@@ -268,8 +300,42 @@ nonisolated final class HubDownloader: Sendable {
             counter.add(-download.written)
             throw error
         }
+        guard try Self.matchesChecksum(partial, etag: file.etag, size: file.size) else {
+            try? fileManager.removeItem(at: partial)
+            counter.add(-file.size)
+            throw DownloadError.checksumMismatch(file.path)
+        }
         if fileManager.fileExists(atPath: destination.path) { try fileManager.removeItem(at: destination) }
         try fileManager.moveItem(at: partial, to: destination)
+    }
+
+    /// Whether the file is the one the hub named: the etag is the sha256 of an LFS file, and the
+    /// git blob id (sha1 of `blob <size>\0` and the bytes) of any other. Other etags are not checked.
+    static func matchesChecksum(_ url: URL, etag: String, size: Int64) throws -> Bool {
+        let expected = etag.lowercased()
+        guard expected.allSatisfy(\.isHexDigit) else { return true }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        func digest<H: HashFunction>(_ hash: inout H) throws -> String {
+            // Each chunk is freed before the next: without the pool a file of 11 GB takes 11 GB of memory.
+            while try autoreleasepool(invoking: {
+                guard let chunk = try handle.read(upToCount: 8 << 20), !chunk.isEmpty else { return false }
+                hash.update(data: chunk)
+                return true
+            }) {}
+            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+        switch expected.count {
+        case 64:
+            var hash = SHA256()
+            return try digest(&hash) == expected
+        case 40:
+            var hash = Insecure.SHA1()
+            hash.update(data: Data("blob \(size)\0".utf8))
+            return try digest(&hash) == expected
+        default:
+            return true
+        }
     }
 
     /// Runs `attempt` again after a failure of the network or the server, waiting longer each

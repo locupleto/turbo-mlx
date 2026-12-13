@@ -4,6 +4,8 @@ import Foundation
 /// strongly it applies.
 nonisolated struct LoRAChoice: Codable, Hashable, Sendable {
     static let scaleRange = 0.0...2.0
+    /// The most LoRAs a model takes at once.
+    static let maxCount = ModelFamily.maxLoRAs
 
     /// The file's name in the library folder.
     var file: String
@@ -27,6 +29,9 @@ nonisolated enum LoRABase: Hashable, Sendable {
     /// FLUX 3 Image Klein (one width, 3072).
     case flux3
     case qwenImage
+    case moss
+    /// Ideogram 4.6, whose layers are named as Z-Image's; its transformer is wider, 4608 against 3840.
+    case ideogram
     /// LTX-2.3 and LTX-2.5 (4096 wide); another width is LTX-Video 0.9 or another video model
     /// keyed the same way.
     case ltx(width: Int?)
@@ -40,6 +45,8 @@ nonisolated enum LoRABase: Hashable, Sendable {
         case .flux2(let width): width == 4096 ? "FLUX.2 Klein 9B" : width == 3072 ? "FLUX.2 Klein 4B" : "FLUX.2 Klein"
         case .flux3: "FLUX 3 Image Klein"
         case .qwenImage: "Qwen-Image"
+        case .moss: "MOSS-Image"
+        case .ideogram: "Ideogram 4.6"
         case .ltx(let width): width == nil || width == 4096 ? "LTX-2" : "an older LTX-Video"
         case .flux1: "FLUX.1"
         case .stableDiffusion: "Stable Diffusion"
@@ -55,6 +62,8 @@ nonisolated enum LoRABase: Hashable, Sendable {
         case .flux3: model.family == .flux3Klein
         // Qwen-Image's editor has its transformer: a LoRA of one is a LoRA of the other.
         case .qwenImage: model.family == .qwenImage || model.family == .qwenImageEdit
+        case .moss: model.family == .mossImage
+        case .ideogram: model.family == .ideogram46
         // LTX-2.3's and LTX-2.5's transformers have the same layers: which one a LoRA was made
         // for shows in its results, not its shapes.
         case .ltx(let width): model.family.isLTX && (width == nil || width == 4096)
@@ -66,7 +75,7 @@ nonisolated enum LoRABase: Hashable, Sendable {
     /// Whether any model the app knows of could run it.
     var isSupported: Bool {
         switch self {
-        case .zImage, .flux2, .flux3, .qwenImage, .unknown: true
+        case .zImage, .flux2, .flux3, .qwenImage, .moss, .ideogram, .unknown: true
         case .ltx(let width): width == nil || width == 4096
         case .flux1, .stableDiffusion: false
         }
@@ -83,9 +92,12 @@ nonisolated struct LoRAFileInfo: Hashable, Sendable {
     enum ReadError: LocalizedError {
         case unreadable
         case notLoRA
+        /// Another kind of adapter (LoKr, LoHa), which the engine refuses too.
+        case unsupported(String)
 
         var errorDescription: String? {
             switch self {
+            case .unsupported(let kind): "The file is a \(kind) adapter, a kind Turbo MLX does not apply yet."
             case .unreadable: "The file is not a safetensors file."
             case .notLoRA: "The file holds no LoRA matrices: it may be a whole model rather than a LoRA."
             }
@@ -100,6 +112,8 @@ nonisolated struct LoRAFileInfo: Hashable, Sendable {
             guard let (path, matrix) = parse(key) else { continue }
             if matrix == .down { downs[path] = shape } else if matrix == .up { ups[path] = shape }
         }
+        if tensors.keys.contains(where: { $0.contains(".lokr_") }) { throw ReadError.unsupported("LoKr") }
+        if tensors.keys.contains(where: { $0.contains(".hada_w1_") }) { throw ReadError.unsupported("LoHa") }
         guard !downs.isEmpty, !ups.isEmpty else { throw ReadError.notLoRA }
         return LoRAFileInfo(base: base(downs: downs, ups: ups, metadata: metadata), triggerWords: triggerWords(metadata),
                             layers: downs.count)
@@ -171,7 +185,9 @@ nonisolated struct LoRAFileInfo: Hashable, Sendable {
         let width = attentionWidth(downs)
         let note = [metadata["ss_base_model_version"], metadata["modelspec.architecture"], metadata["base_model"]]
             .compactMap { $0?.lowercased() }.joined(separator: " ")
+        if note.contains("ideogram") { return .ideogram }
         if note.contains("zimage") || note.contains("z-image") || note.contains("z_image") { return .zImage }
+        if ["moss-image", "moss_image", "moss image", "mossimage"].contains(where: note.contains) { return .moss }
         if note.contains("qwen") { return .qwenImage }
         if note.contains("ltx") { return .ltx(width: ltxWidth(downs)) }
         if ["flux3", "flux.3", "flux-3", "flux_3", "flux 3"].contains(where: note.contains) { return .flux3 }
@@ -182,8 +198,14 @@ nonisolated struct LoRAFileInfo: Hashable, Sendable {
         // Underscored keys were turned into dots above, so names are matched loosely.
         let paths = Array(downs.keys)
         func any(_ test: (String) -> Bool) -> Bool { paths.contains(where: test) }
+        // MOSS-Image's blocks hold their layers in `proj` (`layers.0.proj.q`), before Z-Image, whose
+        // blocks are `layers` too (`layers.0.attention.to_q`).
+        if any({ path in
+            let parts = path.split(separator: ".")
+            return parts.count > 3 && parts[0] == "layers" && parts[2] == "proj"
+        }) { return .moss }
         if any({ $0.hasPrefix("layers.") || $0.hasPrefix("noise.refiner") || $0.hasPrefix("context.refiner") || $0.hasPrefix("noise_refiner") || $0.hasPrefix("context_refiner") }) {
-            return .zImage
+            return isIdeogram(downs: downs, ups: ups) ? .ideogram : .zImage
         }
         if any({ $0.hasPrefix("down.blocks") || $0.hasPrefix("up.blocks") || $0.hasPrefix("mid.block") || $0.hasPrefix("down_blocks") || $0.hasPrefix("up_blocks") || $0.hasPrefix("mid_block") || $0.hasPrefix("te.") || $0.hasPrefix("te1.") || $0.hasPrefix("te2.") || $0.hasPrefix("text_encoder") }) {
             return .stableDiffusion
@@ -225,6 +247,15 @@ nonisolated struct LoRAFileInfo: Hashable, Sendable {
         if let last = blocks.max(), last >= 19 { return .qwenImage }
         if width == 4096 { return .flux2(width: 4096) }
         return .unknown
+    }
+
+    /// Whether `layers.N…` are Ideogram's: 4608 wide where Z-Image is 3840, on the side of any layer of a
+    /// block that faces the stream, or its own name for the attention's output (`o`; `qkv` is Z-Image's too).
+    private static func isIdeogram(downs: [String: [Int]], ups: [String: [Int]]) -> Bool {
+        let blocks = downs.filter { $0.key.hasPrefix("layers.") }
+        return blocks.contains { path, shape in
+            shape.last == 4608 || path.hasSuffix("attention.o")
+        } || ups.contains { $0.key.hasPrefix("layers.") && $0.value.first == 4608 }
     }
 
     /// LTX's video width, from the input size of the video self-attention's query.

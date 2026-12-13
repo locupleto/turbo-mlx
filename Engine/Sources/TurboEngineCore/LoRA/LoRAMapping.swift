@@ -26,13 +26,15 @@ public struct LoRAMapping {
         }
     }
 
-    /// The families' tables, by mflux's mapping.
+    /// The families' tables, by mflux's mapping (MOSS-Image's and Ideogram's are the engine's own).
     public enum Table: String, Sendable {
         case zImage = "Z-Image"
         case flux2 = "FLUX.2"
         case qwen = "Qwen-Image"
         case ltx = "LTX-2"
         case flux3 = "FLUX 3"
+        case moss = "MOSS-Image"
+        case ideogram = "Ideogram 4.6"
 
         var rows: [Row] {
             switch self {
@@ -41,6 +43,8 @@ public struct LoRAMapping {
             case .flux3: LoRAMapping.flux3Rows
             case .qwen: LoRAMapping.qwenRows + LoRAMapping.qwenExtraRows
             case .ltx: []
+            case .moss: LoRAMapping.mossRows
+            case .ideogram: LoRAMapping.ideogramRows
             }
         }
 
@@ -48,7 +52,7 @@ public struct LoRAMapping {
         var renames: [(String, String)] {
             switch self {
             case .ltx: LoRAMapping.ltxRenames
-            case .zImage, .flux2, .flux3, .qwen: []
+            case .zImage, .flux2, .flux3, .qwen, .moss, .ideogram: []
             }
         }
     }
@@ -74,6 +78,44 @@ public struct LoRAMapping {
         Row("transformer_blocks.{block}.img_mod.1", "transformer_blocks.{block}.img_mod_linear", .none),
         Row("transformer_blocks.{block}.txt_mod.1", "transformer_blocks.{block}.txt_mod_linear", .none),
     ]
+
+    /// MOSS-Image, which mflux does not have. Its published LoRAs name the layers as the checkpoint
+    /// does, some with the query, key and value in one `qkv` (the layout ComfyUI runs), and with the
+    /// timestep MLP's numbers, which the module names. The layers outside the blocks (`text_embedder.…`,
+    /// `video_embedder`, `shared_block_modulation`, …) are the model's own and need no row.
+    static let mossRows: [Row] = [
+        Row("layers.{block}.proj.q", "layers.{block}.proj.q", .none),
+        Row("layers.{block}.proj.k", "layers.{block}.proj.k", .none),
+        Row("layers.{block}.proj.v", "layers.{block}.proj.v", .none),
+        Row("layers.{block}.proj.qkv", "layers.{block}.proj.q", .q),
+        Row("layers.{block}.proj.qkv", "layers.{block}.proj.k", .k),
+        Row("layers.{block}.proj.qkv", "layers.{block}.proj.v", .v),
+        Row("layers.{block}.proj.o", "layers.{block}.proj.o", .none),
+        Row("layers.{block}.proj.ffn_up_gate", "layers.{block}.proj.ffn_up_gate", .none),
+        Row("layers.{block}.proj.ffn_down", "layers.{block}.proj.ffn_down", .none),
+        Row("time_embedding.0", "time_embedding.linear_1", .none),
+        Row("time_embedding.2", "time_embedding.linear_2", .none),
+    ]
+
+    /// Ideogram 4.6: diffusers' names (separate query, key and value layers, as in the checkpoint) and those
+    /// of Ideogram's own code, which its LoRA trainer and ComfyUI use (one `qkv`, the output `o`). The layers
+    /// outside the blocks need rows only for the files that write their names with underscores.
+    static let ideogramRows: [Row] = [
+        Row("layers.{block}.attention.to_q", "layers.{block}.attention.to_q", .none),
+        Row("layers.{block}.attention.to_k", "layers.{block}.attention.to_k", .none),
+        Row("layers.{block}.attention.to_v", "layers.{block}.attention.to_v", .none),
+        Row("layers.{block}.attention.to_out.0", "layers.{block}.attention.to_out", .none),
+        Row("layers.{block}.attention.to_out", "layers.{block}.attention.to_out", .none),
+        Row("layers.{block}.attention.qkv", "layers.{block}.attention.to_q", .q),
+        Row("layers.{block}.attention.qkv", "layers.{block}.attention.to_k", .k),
+        Row("layers.{block}.attention.qkv", "layers.{block}.attention.to_v", .v),
+        Row("layers.{block}.attention.o", "layers.{block}.attention.to_out", .none),
+        Row("layers.{block}.feed_forward.w1", "layers.{block}.feed_forward.w1", .none),
+        Row("layers.{block}.feed_forward.w2", "layers.{block}.feed_forward.w2", .none),
+        Row("layers.{block}.feed_forward.w3", "layers.{block}.feed_forward.w3", .none),
+        Row("layers.{block}.adaln_modulation", "layers.{block}.adaln_modulation", .none),
+    ] + ["input_proj", "ref_latent_proj", "llm_cond_proj", "adaln_proj", "t_embedding.mlp_in", "t_embedding.mlp_out",
+         "final_layer.linear", "final_layer.adaln_modulation"].map { Row($0, $0, .none) }
 
     enum Matrix {
         /// `lora_A` (`lora_down`): [rank, in].

@@ -14,16 +14,28 @@ nonisolated enum MemoryEstimate {
         var floor: Double
         var base: Double
         var perMegapixel: Double
+        var perReferenceMegapixel = MemoryEstimate.perReferenceMegapixel
+        /// The most reference megapixels that add to it.
+        var maxReferenceMegapixels = Double.infinity
 
-        func gigabytes(_ megapixels: Double) -> Double { max(floor, base + perMegapixel * megapixels) }
+        /// The reference images' tokens go through every pass beside the image's: they weigh on the
+        /// transformer's phase, the floor, not on the decoding the line follows.
+        func gigabytes(_ megapixels: Double, references: Double) -> Double {
+            max(floor + perReferenceMegapixel * min(references, maxReferenceMegapixels), base + perMegapixel * megapixels)
+        }
     }
+
+    /// GB a megapixel of reference images adds to a pass: measured at the models' widths (12 December 2026),
+    /// 0.65 for FLUX 3 Klein up to ten pictures of a megapixel, 0.58 for FLUX.2 Klein 4B up to four.
+    private static let perReferenceMegapixel = 0.65
 
     /// This Mac's memory, in GB.
     static let installedGigabytes = Double(ProcessInfo.processInfo.physicalMemory) / Double(1 << 30)
 
     /// Gigabytes the engine should peak at for this request on a Mac with `memory` GB, nil when the
-    /// model is not measured.
-    static func peak(model: ModelDescriptor, size: PixelSize, frames: Int?, lowMemory: Bool, memory: Double = installedGigabytes) -> Double? {
+    /// model is not measured. `references`: the megapixels of the reference images, as the model reads them.
+    static func peak(model: ModelDescriptor, size: PixelSize, frames: Int?, references: Double = 0, lowMemory: Bool,
+                     memory: Double = installedGigabytes) -> Double? {
         if model.family.isLTX, model.isBuiltIn {
             return clipPeak(model: model, size: size, frames: frames ?? 121, lowMemory: lowMemory, memory: memory)
         }
@@ -33,8 +45,11 @@ nonisolated enum MemoryEstimate {
         if model.family == .mossSoundEffect {
             return soundPeak(frames: frames ?? 1500, lowMemory: lowMemory)
         }
-        return peaks(model.id, lowMemory: lowMemory)?.gigabytes(size.megapixels)
+        return peaks(model.id, lowMemory: lowMemory)?.gigabytes(size.megapixels, references: references)
     }
+
+    /// Describe Image's peak (Qwen2.5-VL 7B in 4 bits): 6.5 to 7.1 GB measured.
+    static let describerPeak = 7.1
 
     /// What a generation may take on a Mac with `memory` GB: all of it but what macOS and the app keep.
     static func available(memory: Double = installedGigabytes) -> Double { memory - 2.5 }
@@ -59,7 +74,11 @@ nonisolated enum MemoryEstimate {
     // 1536, above 2048 by 3 and 9 GB. MOSS-Image, 8 bits on loading (18 October 2026): with Save memory 8.3 / 9.1 /
     // 15.7 / 24.0 GB at 512 / 1024 / 1536 / 2048 (a new prompt the same: the transformer goes before the encoder
     // returns), the decode setting it from 1536 px; without, the encoder's 8.3 GB more, 14.7 / 17.1 measured. The lines
-    // run through 1536 and 2048, 0.6–1 GB above 1024.
+    // run through 1536 and 2048, 0.6–1 GB above 1024. Ideogram 4.6, 8 bits (12 December 2026): with Save memory
+    // 10.6 / 11.4 / 11.4 / 15.2 GB at 512 / 1024 / 1536 / 2048, a new prompt the same, ten pictures 11.8 (the encoder,
+    // the transformer and the decoder are never two in memory); without, 20.5 / 22.4 / 27.1 and 33.8 worked out from
+    // the two. Reading a single picture of 4 MP, 1.05 megapixels of tokens, takes 9.2 GB, beside everything else only
+    // without Save memory: 27.7. Several are read one at a time, at 1 MP each: ten of them, 21.6.
     private static func peaks(_ id: String, lowMemory: Bool) -> Peak? {
         switch (id, lowMemory) {
         case ("mflux-community/flux2-klein-4b-mflux-q4", _): Peak(floor: 6.3, base: 3.8, perMegapixel: 8.46)
@@ -77,6 +96,10 @@ nonisolated enum MemoryEstimate {
         case ("black-forest-labs/flux-3-image-klein", true): Peak(floor: 6.8, base: 2.0, perMegapixel: 8.81)
         case ("mlx-community/MOSS-Image-SFT-bf16", false): Peak(floor: 14.7, base: 13.3, perMegapixel: 4.55)
         case ("mlx-community/MOSS-Image-SFT-bf16", true): Peak(floor: 8.3, base: 5.0, perMegapixel: 4.55)
+        case ("mlx-community/Ideogram-4.6-dev-8bit", false):
+            Peak(floor: 20.5, base: 18.45, perMegapixel: 3.67, perReferenceMegapixel: 6.9, maxReferenceMegapixels: 1.05)
+        case ("mlx-community/Ideogram-4.6-dev-8bit", true):
+            Peak(floor: 11.4, base: -0.15, perMegapixel: 3.67, perReferenceMegapixel: 0.2)
         case ("numz/SeedVR2_comfyUI", _): Peak(floor: 10.7, base: 7.0, perMegapixel: 0.66)
         case ("mlx-community/SenseNova-U1.5-8B-MoT-8step-4bit", false): Peak(floor: 10.9, base: 10.7, perMegapixel: 0.3)
         case ("mlx-community/SenseNova-U1.5-8B-MoT-8step-4bit", true): Peak(floor: 7.7, base: 7.5, perMegapixel: 0.2)
@@ -117,17 +140,20 @@ nonisolated enum MemoryEstimate {
     // LTX-2.5 4-bit (30 September 2026), its Gemma 4 larger than Gemma 3 in 4 bits: 19.1 GB with
     // Save memory for 5 s at 768 × 512, 33.8 GB without it for 5 s at 640 × 640, the formula's
     // 18.2 and 30.7 plus about 1 and 3 GB.
+    // The large sizes (`PixelSize.hdVideoResolutions`) are not measured but for a second at
+    // 1080p, 16.2 GB: past the largest clip of those above (5 s at 1024 × 576) the transformer's phase is
+    // taken to grow by each token as the fitted line with Save memory does.
     private static func clipPeak(model: ModelDescriptor, size: PixelSize, frames: Int, lowMemory: Bool, memory: Double) -> Double {
         let heavier = (model.id.contains("q8") ? (lowMemory ? 8.6 : 7.1) : 0)
             + (model.family == .ltx25 ? (lowMemory ? 1 : 3.1) : 0)
-        let megapixels = size.megapixels
+        let megapixels = size.ltxRenderSize.megapixels
         let latentFrames = Double((max(frames, 1) - 1) / 8 + 1)
         let fitted = lowMemory
             ? 11.63 + heavier + 14.2 * megapixels + 0.1575 * megapixels * latentFrames
             : 19.9 + heavier + 14.2 * megapixels + 0.763 * megapixels * latentFrames
         // With Save memory the transformer is gone when the decoders run; without it, Gemma and
         // the transformer stay.
-        let transformerPhase = (lowMemory ? 17.5 : 22) + heavier
+        let transformerPhase = (lowMemory ? 17.5 : 22) + heavier + 0.1575 * max(megapixels * latentFrames - 9.5, 0)
         let residentAtDecode = lowMemory ? 2 : 21 + heavier
         let budget = max(min(memory / 2, memory * 3 / 4 - residentAtDecode), 3)
         return min(fitted, max(transformerPhase, residentAtDecode + budget))

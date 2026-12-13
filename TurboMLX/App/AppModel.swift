@@ -33,12 +33,24 @@ final class AppModel {
         /// LTX's Quality mode needs its dev transformer, downloaded apart (`ModelFamily.qualityFiles`).
         case qualityNotDownloaded
         case qualityDownloading
-        /// The LoRA chosen for the model is not in the library any more, or not for this model.
+        /// LTX-2.5 picks the clip's length with a file that packs downloaded up to 1.12 lack
+        /// (`ModelFamily.durationFiles`).
+        case durationFileMissing
+        /// A LoRA chosen for the model is not in the library any more, or not for this model.
         case loraMissing(String)
         case loraMismatch(String, base: String)
+        /// A LoRA chosen for a model of Draw Things is not among those it lists, or not for the
+        /// model: what to do about it.
+        case drawThingsLoRA(String)
         /// The generation should need more memory than this Mac can give (`MemoryEstimate`):
         /// about `needed` GB, and what would bring it within reach.
         case notEnoughMemory(needed: Int, remedy: String)
+        /// The model is another app's (Draw Things), whose server does not answer.
+        case appNotRunning(LocalApp)
+        /// LM Studio is writing the prompt (`PromptWriter`).
+        case writingPrompt
+        /// A picture's description is being written into the prompt (Describe Image).
+        case describingPicture
 
         var hint: String {
             switch self {
@@ -51,10 +63,15 @@ final class AppModel {
             case .upscaleTooLarge: "Choose a smaller scale: at most 4096 × 4096 pixels."
             case .qualityNotDownloaded: "Quality runs the full model: download its files once."
             case .qualityDownloading: "Waiting for the Quality files to download."
+            case .durationFileMissing: "Duration from the prompt needs a small file this copy of the model lacks: download it once, or turn it off."
             case .loraMissing(let name): "The LoRA \(name) is no longer among your LoRAs: add it again, or choose None."
             case .loraMismatch(let name, let base): "The LoRA \(name) is for \(base), not this model: choose another one, or None."
+            case .drawThingsLoRA(let why): why
             case .notEnoughMemory(let needed, let remedy):
                 "Needs about \(needed) GB of memory, more than this Mac’s \(MemoryEstimate.installed) GB can give: \(remedy)."
+            case .appNotRunning(let app): app.unreachable(at: LocalAppCatalog.shared.address(of: app))
+            case .writingPrompt: "Waiting for LM Studio to finish the prompt."
+            case .describingPicture: "Waiting for the picture’s description to finish."
             }
         }
     }
@@ -63,8 +80,13 @@ final class AppModel {
     let downloads = DownloadCenter()
     let history = HistoryStore()
     let loraLibrary = LoRALibrary()
+    let promptWriter = PromptWriter()
+    /// This launch is not the app's first on this Mac (`News`). Above the updater, which starts Sparkle.
+    let isUpdate = News.isUpdate()
     #if !SEALED
     let updater = AppUpdater()
+    /// Agents' way in (Settings › Agents).
+    let mcp = MCPServer()
     #endif
 
     private(set) var models: [ModelDescriptor]
@@ -74,6 +96,8 @@ final class AppModel {
     private(set) var bytesOnDisk: [String: Int64] = [:]
     /// Installed models that also have the Quality mode's files (`ModelFamily.qualityFiles`).
     private(set) var qualityInstalled: Set<String> = []
+    /// Installed models that can pick a clip's length (`ModelFamily.durationFiles`).
+    private(set) var durationInstalled: Set<String> = []
     /// Model to generate with once its Quality files are downloaded.
     @ObservationIgnored private var generateAfterQuality: String?
     let locator = ModelLocator()
@@ -89,7 +113,7 @@ final class AppModel {
                 preloadIfUseful()
             }
             guard selectedModelID != oldValue, let model = selectedModel,
-                  let previous = models.first(where: { $0.id == oldValue }),
+                  let previous = self.model(id: oldValue),
                   previous.family != model.family
                     || previous.defaultSteps(quality: settings.fullPipeline(for: previous)) != model.defaultSteps(quality: settings.fullPipeline(for: model))
             else { return }
@@ -123,11 +147,13 @@ final class AppModel {
     /// The settings and model the "+" brings back, as last changed there (saved across launches).
     @ObservationIgnored private var draft: (settings: GenerationSettings, modelID: String)?
 
-    private func storeDraft() {
-        draft = (settings, selectedModelID)
+    private func storeDraft() { storeDraft(settings, modelID: selectedModelID) }
+
+    private func storeDraft(_ settings: GenerationSettings, modelID: String) {
+        draft = (settings, modelID)
         let defaults = UserDefaults.standard
         if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: Keys.draftSettings) }
-        defaults.set(selectedModelID, forKey: Keys.draftModel)
+        defaults.set(modelID, forKey: Keys.draftModel)
     }
 
     /// Model path the worker was asked to load ahead of time, so the request is not repeated.
@@ -137,9 +163,68 @@ final class AppModel {
     @ObservationIgnored private var preloadScheduled = false
 
     private(set) var queue: [GenerationJob] = []
-    private(set) var activeJob: GenerationJob?
+    private(set) var activeJob: GenerationJob? {
+        didSet { releaseLockWhenIdle() }
+    }
+    /// Held while the engine works (a job, a picture's description), so that the `turbo` command-line
+    /// tool never generates at the same time (and waits, or says so); the app waits for the tool's
+    /// generation the same way.
+    private let generationLock = GenerationLock()
+    /// `turbo` is generating, and what is asked of the engine starts when it is done.
+    private(set) var waitsForTool = false
+    @ObservationIgnored private var toolRetry: Task<Void, Never>?
     var viewer = ViewerSelection.live
     var alert: AppAlert?
+    /// The What's New sheet.
+    var showsNews = false
+
+    /// A picture being described into the prompt (Describe Image).
+    struct Description: Equatable {
+        let id = UUID()
+        let picture: URL
+        /// LM Studio writes it, not the engine.
+        var byLMStudio = false
+        /// Sent to the engine (an engine that starts again has lost it).
+        var sent = false
+        /// The engine's phase: nil while it finishes what it was doing, then "loading", "encoding", "writing"
+        /// (LM Studio's: the last two).
+        var phase: String?
+        /// The prompt block the text goes into, once the first words have come.
+        var block: PromptBlock.ID?
+    }
+
+    private(set) var describing: Description? {
+        didSet { releaseLockWhenIdle() }
+    }
+    /// Where the describer is on disk, when it is downloaded (`ModelCatalog.describer`).
+    private(set) var describerLocation: URL?
+    /// A picture to describe once the user agrees to download the describer: the question shows while it is set.
+    var describerOffer: URL?
+    /// The picture to describe once the describer's download has finished.
+    private(set) var describeAfterDownload: URL?
+    /// LM Studio's description under way.
+    @ObservationIgnored private var describeTask: Task<Void, Never>?
+    /// What describes pictures, chosen in Settings → Apps: one of LM Studio's models that read them, by its key;
+    /// `builtInDescriber`; or nil, LM Studio while its server runs and the built-in one otherwise.
+    var describerChoice: String? = UserDefaults.standard.string(forKey: "describer") {
+        didSet { UserDefaults.standard.set(describerChoice, forKey: "describer") }
+    }
+    /// `describerChoice` for `ModelCatalog.describer`, which the engine runs.
+    static let builtInDescriber = "builtIn"
+
+    /// LM Studio's model that describes pictures, among those that read them: the one chosen, else the one that
+    /// writes the prompts, else one already in its memory, else its first. Nil when there is none, or when the
+    /// built-in describer is chosen.
+    var lmStudioDescriber: ServerTextModel? {
+        guard describerChoice != Self.builtInDescriber else { return nil }
+        let models = LocalAppCatalog.shared.textModels.filter { $0.vision == true }
+        return models.first { $0.key == describerChoice } ?? models.first { $0.key == promptWriter.modelKey }
+            ?? models.first { $0.loaded == true } ?? models.first
+    }
+
+    /// The undo manager of the view that asked for the description, where ⌘Z finds the prompt it replaced.
+    @ObservationIgnored private weak var describeUndoManager: UndoManager?
+
     /// Model to generate with as soon as its download completes ("Download and Generate").
     private(set) var generateAfterDownload: String?
     @ObservationIgnored private var started = false
@@ -163,16 +248,47 @@ final class AppModel {
     /// The history item under the pointer in the strip, which a drag there moves.
     @ObservationIgnored var pointedHistoryItem: HistoryItem.ID?
 
-    /// The history left to right, as the strip shows it and ⌘[ ⌘] walk it.
+    /// The search and Favorites Only in the strip's header.
+    var historyFilter = HistoryFilter() {
+        didSet { if historyFilter != oldValue { madeWhileFiltered = [] } }
+    }
+
+    /// The items made since the filter last changed, which the strip shows whatever they are: a
+    /// generation that went out of sight as it finished would look lost.
+    private var madeWhileFiltered: Set<HistoryItem.ID> = []
+
+    /// The history left to right, as the strip shows it and ⌘[ ⌘] walk it: what the filter lets through.
     var arrangedHistory: [HistoryItem] {
-        history.arranged(historyOrder)
+        let arranged = history.arranged(historyOrder)
+        guard historyFilter.isActive else { return arranged }
+        return arranged.filter(stripShows)
+    }
+
+    private func stripShows(_ item: HistoryItem) -> Bool {
+        madeWhileFiltered.contains(item.id)
+            || historyFilter.admits(item, number: history.number(of: item), loraNames: loraNames(of: item))
+    }
+
+    /// The names of an item's LoRAs, as the app shows them: one of Draw Things' as Draw Things names it.
+    func loraNames(of item: HistoryItem) -> [String] {
+        (item.request.loras ?? []).map {
+            LocalApp.drawThings.owns(item.modelID) ? LocalAppCatalog.shared.drawThingsLoRA(file: $0.file).name : $0.name
+        }
     }
 
     /// A drag in the strip: `id` goes where `target` is, and the strip keeps the custom order from
-    /// then on (a first drag starts it from the order by date).
+    /// then on (a first drag starts it from the order by date). The move is made in the whole
+    /// history, filtered or not: the item lands right next to `target`, as the strip shows it, and
+    /// the items a search or Favorites Only hides keep their places. A custom order of the shown
+    /// items alone would have sent the hidden ones after them all, by date, so dragging stays on.
     func moveHistoryItem(_ id: HistoryItem.ID, to target: HistoryItem.ID) {
-        history.move(id, to: target, in: arrangedHistory)
+        history.move(id, to: target, in: history.arranged(historyOrder))
         historyOrder = .custom
+    }
+
+    /// Stars the item or takes its star away: its menu, its star in the strip, the toolbar's, ⌘D.
+    func toggleFavorite(_ item: HistoryItem) {
+        history.toggleFavorite(item.id)
     }
 
     init() {
@@ -193,7 +309,8 @@ final class AppModel {
         // The controls open on the draft, as the "+" left it.
         if let data = defaults.data(forKey: Keys.draftSettings),
            let saved = try? JSONDecoder().decode(GenerationSettings.self, from: data),
-           let modelID = defaults.string(forKey: Keys.draftModel), catalog.contains(where: { $0.id == modelID }) {
+           let modelID = defaults.string(forKey: Keys.draftModel),
+           catalog.contains(where: { $0.id == modelID }) || LocalApp.drawThings.owns(modelID) {
             settings = saved
             selectedModelID = modelID
         }
@@ -201,6 +318,9 @@ final class AppModel {
 
         backend.onReady = { [weak self] in
             self?.preloadRequested = nil
+            // A description sent to the engine before it started again is lost; one waiting for it goes now.
+            if let current = self?.describing, current.sent, !current.byLMStudio { self?.describing = nil }
+            self?.sendDescription()
             self?.pump()
             self?.preloadIfUseful()
         }
@@ -208,6 +328,7 @@ final class AppModel {
         backend.onCrash = { [weak self] in self?.backendCrashed($0) }
         downloads.onFinish = { [weak self] in self?.downloadFinished($0) }
         downloads.onQualityFinish = { [weak self] in self?.qualityDownloadFinished($0) }
+        downloads.onHelperFinish = { [weak self] _ in self?.describerDownloadFinished() }
         refreshInstalled()
     }
 
@@ -215,7 +336,7 @@ final class AppModel {
         guard !started else { return }
         started = true
         history.load()
-        history.pruneReferences(keeping: [settings.referenceImage, settings.lastFrameImage].compactMap { $0 })
+        history.pruneReferences(keeping: [settings.referenceImage, settings.lastFrameImage].compactMap { $0 } + settings.moreReferenceImages)
         loraLibrary.refresh()
         // The models folder and local model folders before the engine, which inherits the access
         // they open.
@@ -224,9 +345,15 @@ final class AppModel {
         FolderAccess.restore()
         refreshInstalled()
         backend.ensureWorker()
+        #if !SEALED
+        mcp.update(for: self)
+        #endif
     }
 
     func shutdown() {
+        #if !SEALED
+        mcp.stop()
+        #endif
         downloads.cancelAll()
         backend.stopWorker()
     }
@@ -234,10 +361,21 @@ final class AppModel {
     // MARK: Models
 
     var selectedModel: ModelDescriptor? {
-        models.first { $0.id == selectedModelID } ?? models.first
+        model(id: selectedModelID) ?? models.first
     }
 
-    func isInstalled(_ model: ModelDescriptor) -> Bool { installed[model.id] != nil }
+    /// A model of the list, or one of Draw Things' (which are not kept in it: its server says which).
+    func model(id: String) -> ModelDescriptor? {
+        models.first { $0.id == id } ?? ModelCatalog.drawThingsModel(id: id)
+    }
+
+    /// Draw Things' models, as the picker lists them.
+    var drawThingsModels: [ModelDescriptor] { ModelCatalog.drawThingsModels(holding: selectedModelID) }
+
+    /// Downloaded; for one of Draw Things' models, its server answers.
+    func isInstalled(_ model: ModelDescriptor) -> Bool {
+        model.family.runsInEngine ? installed[model.id] != nil : LocalAppCatalog.shared.isReachable(.drawThings)
+    }
 
     /// The model the engine holds in memory, if it is one of the catalog's.
     var loadedModel: ModelDescriptor? {
@@ -274,12 +412,18 @@ final class AppModel {
                 bytes[repo] = locator.bytesOnDisk(of: repo)
             }
         }
+        bytes[ModelCatalog.describer.repo] = locator.bytesOnDisk(of: ModelCatalog.describer.repo)
+        describerLocation = locator.location(of: ModelCatalog.describer)
         installed = found
         bytesOnDisk = bytes
-        qualityInstalled = Set(found.compactMap { id, url in
-            guard let model = models.first(where: { $0.id == id }), !model.family.qualityFiles.isEmpty else { return nil }
-            return model.family.qualityFiles.allSatisfy { FileManager.default.fileExists(atPath: url.appending(path: $0).path) } ? id : nil
-        })
+        qualityInstalled = Set(models.filter { Self.has($0.family.qualityFiles, in: found[$0.id]) }.map(\.id))
+        durationInstalled = Set(models.filter { Self.has($0.family.durationFiles, in: found[$0.id]) }.map(\.id))
+    }
+
+    /// Whether an installed model's folder has the files of one of its modes, if it has such a mode.
+    private static func has(_ files: [String], in folder: URL?) -> Bool {
+        guard let folder, !files.isEmpty else { return false }
+        return ModelLocator.hasFiles(files, in: folder)
     }
 
     func hasQualityFiles(_ model: ModelDescriptor) -> Bool { qualityInstalled.contains(model.id) }
@@ -303,7 +447,7 @@ final class AppModel {
         downloads.start(model, locator: locator)
     }
 
-    /// Downloads the selected model, then generates with the current prompt.
+    /// Downloads the selected model, or the files it lacks, then generates with the current prompt.
     func downloadAndGenerate() {
         guard let model = selectedModel else { return }
         let isEmpty = model.family.takesPrompt ? settings.trimmedPrompt.isEmpty : !hasReferenceImage
@@ -381,7 +525,9 @@ final class AppModel {
             }
             return
         }
-        guard backend.status == .ready, backend.loadedModelPath != location.path, preloadRequested != location.path
+        // Nor while `turbo` generates: the model would take its memory.
+        guard backend.status == .ready, backend.loadedModelPath != location.path, preloadRequested != location.path,
+              !generationLock.isBusy
         else { return }
         preloadRequested = location.path
         try? backend.send(.load(model: model, modelPath: location.path, textEncoderPath: locator.companionLocation(of: model)?.path,
@@ -462,21 +608,39 @@ final class AppModel {
 
     var blocker: Blocker? {
         guard let model = selectedModel else { return .noModel }
+        if promptWriter.isWriting { return .writingPrompt }
+        if describing?.block != nil { return .describingPicture }
+        return blocker(for: model, with: settings)
+    }
+
+    /// What keeps `settings` from being generated with `model`: the controls' settings, or those an
+    /// agent asks for (`MCPServer`), which LM Studio writing the controls' prompt does not hold up.
+    func blocker(for model: ModelDescriptor, with settings: GenerationSettings) -> Blocker? {
+        if !model.family.runsInEngine {
+            if !isInstalled(model) { return .appNotRunning(.drawThings) }
+            for choice in drawThingsLoRAs(for: model, with: settings) {
+                if let why = LocalAppCatalog.shared.drawThingsLoRARefusal(choice, modelID: model.id) { return .drawThingsLoRA(why) }
+            }
+            return model.family.takesPrompt && settings.trimmedPrompt.isEmpty ? .emptyPrompt : nil
+        }
         if downloads.isDownloading(model) { return .modelDownloading }
         if !isInstalled(model) { return .modelNotDownloaded }
         if settings.fullPipeline(for: model), !hasQualityFiles(model) {
             return downloads.qualityProgress(model) != nil ? .qualityDownloading : .qualityNotDownloaded
         }
-        if model.family.requiresReferenceImage, !hasReferenceImage { return .missingReference }
+        if settings.autoDuration(for: model.family), !durationInstalled.contains(model.id) { return .durationFileMissing }
+        if model.family.requiresReferenceImage, !hasReferenceImage(in: settings) { return .missingReference }
         if model.family.takesPrompt, settings.trimmedPrompt.isEmpty { return .emptyPrompt }
         if model.family.isSong, settings.songLyrics.isEmpty { return .emptyLyrics }
         if model.family.isUpscaler, let size = settings.upscaledSize, size.megapixels > Upscale.maxMegapixels { return .upscaleTooLarge }
-        switch loraState(for: model) {
-        case .missing(let choice): return .loraMissing(choice.name)
-        case .mismatch(let choice, let base): return .loraMismatch(choice.name, base: base.displayName)
-        case .none, .ready: break
+        for state in loraStates(for: model, with: settings) {
+            switch state {
+            case .missing(let choice): return .loraMissing(choice.name)
+            case .mismatch(let choice, let base): return .loraMismatch(choice.name, base: base.displayName)
+            case .ready: break
+            }
         }
-        return memoryBlocker(for: model)
+        return memoryBlocker(for: model, with: settings)
     }
 
     /// Puts a word (a LoRA's trigger word) at the start of the prompt's first block.
@@ -487,37 +651,59 @@ final class AppModel {
         settings.blocks[0].text = text.isEmpty ? word : "\(word), \(text)"
     }
 
-    /// The LoRA chosen for a model, as the library has it.
+    /// A LoRA chosen for a model, as the library has it.
     enum LoRAState: Equatable {
-        case none
         case ready(LoRAChoice, LoRALibrary.Entry)
         case missing(LoRAChoice)
         case mismatch(LoRAChoice, LoRABase)
     }
 
-    private func loraGigabytes(for model: ModelDescriptor) -> Double {
-        guard case .ready(_, let entry) = loraState(for: model) else { return 0 }
-        return Double(entry.bytes) / Double(1 << 30)
+    /// The LoRAs' matrices, all of them, as large as their files.
+    private func loraGigabytes(for model: ModelDescriptor, with settings: GenerationSettings) -> Double {
+        loraStates(for: model, with: settings).reduce(0) { total, state in
+            guard case .ready(_, let entry) = state else { return total }
+            return total + Double(entry.bytes) / Double(1 << 30)
+        }
     }
 
-    func loraState(for model: ModelDescriptor) -> LoRAState {
-        guard let choice = settings.lora(for: model.family) else { return .none }
+    /// Each LoRA chosen for the model, in order.
+    func loraStates(for model: ModelDescriptor, with settings: GenerationSettings) -> [LoRAState] {
+        settings.loras(for: model.family).map { loraState(of: $0, for: model) }
+    }
+
+    func loraState(of choice: LoRAChoice, for model: ModelDescriptor) -> LoRAState {
         guard let entry = loraLibrary.entry(choice.file) else { return .missing(choice) }
         if let base = entry.info?.base, base.fits(model) == false { return .mismatch(choice, base) }
         return .ready(choice, entry)
     }
 
+    /// The LoRAs a generation on a model of Draw Things names: those chosen for the model's family,
+    /// over gRPC, where each request says its LoRAs (over HTTP those selected in Draw Things apply).
+    func drawThingsLoRAs(for model: ModelDescriptor) -> [LoRAChoice] { drawThingsLoRAs(for: model, with: settings) }
+
+    func drawThingsLoRAs(for model: ModelDescriptor, with settings: GenerationSettings) -> [LoRAChoice] {
+        let apps = LocalAppCatalog.shared
+        guard model.family == .drawThings, apps.drawThingsProtocol == .grpc else { return [] }
+        return settings.drawThingsLoRAs(key: apps.drawThingsLoRAKey(of: model.id))
+    }
+
     /// A generation this Mac cannot hold: the engine would run out of memory and die with it, so
     /// it is refused, with the change that would make it fit.
-    private func memoryBlocker(for model: ModelDescriptor) -> Blocker? {
+    private func memoryBlocker(for model: ModelDescriptor, with settings: GenerationSettings) -> Blocker? {
         let size = settings.size(for: model.family)
         let frames = model.family.media == .video ? settings.videoFrames
             : model.family.isSong ? Int(settings.songSeconds * 25)
             : model.family.media == .audio ? Int(settings.soundSeconds * 50) : nil
-        guard let peak = MemoryEstimate.peak(model: model, size: size, frames: frames, lowMemory: settings.lowMemory)
-        else { return nil }
-        // A LoRA's matrices stay in memory beside the model's, as large as its file.
-        let needed = peak + loraGigabytes(for: model)
+        // An image that starts from its picture reads it once, before the passes.
+        let given = settings.startsFromImage(for: model.family) ? [] : settings.referenceImages(for: model.family)
+        let references = ReferenceTokens.megapixels(of: given.map(ReferencePicture.sizeOrEmpty), family: model.family, size: size)
+        func estimate(lowMemory: Bool, references: Double) -> Double? {
+            MemoryEstimate.peak(model: model, size: size, frames: frames, references: references, lowMemory: lowMemory)
+        }
+        guard let peak = estimate(lowMemory: settings.lowMemory, references: references) else { return nil }
+        // The LoRAs' matrices stay in memory beside the model's, each as large as its file.
+        let loras = loraGigabytes(for: model, with: settings)
+        let needed = peak + loras
         guard needed > MemoryEstimate.available() else { return nil }
         let fitsAtAll = { (candidate: ModelDescriptor) in
             MemoryEstimate.smallestPeak(model: candidate).map { $0 <= MemoryEstimate.available() } ?? false
@@ -525,9 +711,13 @@ final class AppModel {
         let remedy = if MemoryEstimate.smallestPeak(model: model) != nil, !fitsAtAll(model) {
             models.contains(where: fitsAtAll) ? "choose another model" : "the models need a Mac with more memory"
         } else if !settings.lowMemory,
-                  let saving = MemoryEstimate.peak(model: model, size: size, frames: frames, lowMemory: true),
-                  saving <= MemoryEstimate.available() {
+                  let saving = estimate(lowMemory: true, references: references),
+                  saving + loras <= MemoryEstimate.available() {
             "turn on Save memory"
+        } else if loras > 0, peak <= MemoryEstimate.available() {
+            settings.loras(for: model.family).count > 1 ? "use fewer LoRAs" : "generate without the LoRA"
+        } else if given.count > 1, let fewer = estimate(lowMemory: settings.lowMemory, references: 0), fewer + loras <= MemoryEstimate.available() {
+            "use fewer reference images"
         } else if model.family.isUpscaler {
             "choose a smaller scale"
         } else if model.family.media == .video {
@@ -539,7 +729,9 @@ final class AppModel {
     }
 
     /// The settings name a reference image whose file is still there.
-    var hasReferenceImage: Bool {
+    var hasReferenceImage: Bool { hasReferenceImage(in: settings) }
+
+    func hasReferenceImage(in settings: GenerationSettings) -> Bool {
         settings.referenceImage.map { FileManager.default.fileExists(atPath: HistoryStore.referenceURL($0).path) } ?? false
     }
 
@@ -552,19 +744,32 @@ final class AppModel {
 
     func generate() {
         guard blocker == nil, let model = selectedModel else { return }
+        viewer = .live
+        enqueue(model, with: settings)
+    }
+
+    /// Queues what `settings` ask of `model`, a job a seed, and starts on the first: what Generate
+    /// does with the controls' settings, and an agent's request with its own (`MCPServer`). The
+    /// caller has checked `blocker(for:with:)`.
+    @discardableResult
+    func enqueue(_ model: ModelDescriptor, with settings: GenerationSettings, agent: String? = nil) -> [GenerationJob] {
         preloadDeclined = false
+        var jobs: [GenerationJob] = []
         let isVideo = model.family.media == .video
         let isObject = model.family.media == .model3D
         let isSound = model.family.media == .audio
         let upscales = model.family.isUpscaler
         let quality = settings.fullPipeline(for: model)
-        // A reference image whose file is gone (a history folder emptied by hand) is dropped.
-        let reference = settings.referenceImage.flatMap { name in
-            FileManager.default.fileExists(atPath: HistoryStore.referenceURL(name).path) ? name : nil
+        // The reference images the model reads; one whose file is gone (a history folder emptied by
+        // hand) is dropped.
+        let references = settings.referenceImages(for: model.family).filter { name in
+            FileManager.default.fileExists(atPath: HistoryStore.referenceURL(name).path)
         }
         let lastFrame = settings.lastFrameImage.flatMap { name in
             FileManager.default.fileExists(atPath: HistoryStore.referenceURL(name).path) ? name : nil
         }
+        // Every LoRA chosen for the model, each at its strength (the engine sums their adapters).
+        let loras = model.family.takesLoRAs ? settings.loras(for: model.family) : drawThingsLoRAs(for: model, with: settings)
         for seed in settings.nextSeeds() {
             // An upscale and a 3D object have no prompt: the picture (and the factor, the detail) say it all.
             let takesPrompt = model.family.takesPrompt
@@ -581,14 +786,20 @@ final class AppModel {
                 frames: isVideo ? settings.videoFrames : nil,
                 fps: isVideo ? settings.videoFrameRate : nil,
                 autoDuration: isVideo && settings.autoDuration(for: model.family) ? true : nil,
-                referenceImage: model.family.takesReferenceImage ? reference : nil,
+                referenceImage: references.first,
+                moreReferenceImages: references.count > 1 ? Array(references.dropFirst()) : nil,
                 lastFrameImage: model.family.takesLastFrame ? lastFrame : nil,
                 upscale: upscales ? settings.upscale : nil,
                 softness: upscales ? settings.softness : nil,
                 halfPrecision: model.family.supportsHalfPrecision && settings.halfPrecision ? true : nil,
-                loras: settings.lora(for: model.family).map { [$0] },
+                loras: loras.isEmpty ? nil : loras,
                 quality: quality ? true : nil
             )
+            if model.family == .drawThings, request.referenceImage != nil {
+                request.strength = settings.strength
+            }
+            // Image to image: what the image keeps of the picture it starts from.
+            if request.referenceImage != nil { request.imageStrength = settings.imageStrength(for: model.family) }
             if isObject {
                 request.numGaussians = settings.gaussians
                 request.objectMode = settings.objectMode.rawValue
@@ -605,17 +816,20 @@ final class AppModel {
             let output = isVideo ? history.newVideoURL(seed: seed) : isObject ? history.newObjectURL(seed: seed)
                 : isSound ? history.newSongURL(seed: seed) : history.newImageURL(seed: seed)
             let job = GenerationJob(model: model, request: request, outputURL: output)
-            job.plan = TimeEstimate.plan(model: model, request: request, history: history.items, models: models)
+            job.agent = agent
+            // Draw Things' times are its own: no plan to count down from.
+            job.plan = model.family.runsInEngine ? TimeEstimate.plan(model: model, request: request, history: history.items, models: models) : nil
             queue.append(job)
+            jobs.append(job)
         }
-        viewer = .live
         pump()
+        return jobs
     }
 
     /// What the "+" after the history starts from: the last generation queued, running or finished.
     var lastGeneration: (model: ModelDescriptor, request: GenerationRequest)? {
         if let job = queue.last ?? activeJob { return (job.model, job.request) }
-        guard let item = history.items.first, let model = models.first(where: { $0.id == item.modelID }) else { return nil }
+        guard let item = history.items.first, let model = self.model(id: item.modelID) else { return nil }
         return (model, item.request)
     }
 
@@ -639,6 +853,12 @@ final class AppModel {
             return
         }
         guard job === activeJob else { return }
+        // Draw Things: the call is dropped, which over gRPC stops the generation there.
+        if !job.model.family.runsInEngine {
+            job.isCancelling = true
+            job.serverTask?.cancel()
+            return
+        }
         if job.isCancelling {
             // Asked twice: the worker is inside a step that cannot be interrupted (loading,
             // prompt encoding, decoding). Restart it; the model will be reloaded next time.
@@ -651,15 +871,49 @@ final class AppModel {
         }
     }
 
+    /// Puts jobs that are waiting together at `place` among those waiting (0: the next to start), in
+    /// the order given. The running one stays first.
+    func moveInQueue(_ jobs: [GenerationJob], to place: Int) {
+        var others = queue.filter { job in !jobs.contains { $0 === job } }
+        others.insert(contentsOf: jobs, at: min(max(place, 0), others.count))
+        queue = others
+    }
+
     func cancelAll() {
         queue.removeAll()
         if let activeJob { cancel(activeJob) }
         queueChanged()
     }
 
+    /// Takes the engine's turn on this Mac, or false while the command-line tool is generating: two
+    /// models at once would share the memory. What waits for it is tried again every two seconds.
+    private func takesLock() -> Bool {
+        guard generationLock.acquire() == .busy else {
+            waitsForTool = false
+            return true
+        }
+        waitsForTool = true
+        if toolRetry == nil {
+            toolRetry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self else { return }
+                toolRetry = nil
+                waitsForTool = false
+                sendDescription()
+                pump()
+            }
+        }
+        return false
+    }
+
+    private func releaseLockWhenIdle() {
+        if activeJob == nil, describing?.sent != true { generationLock.release() }
+    }
+
     private func pump() {
         defer { queueChanged() }
         guard activeJob == nil, let job = queue.first else { return }
+        if !job.model.family.runsInEngine { return start(drawThings: job) }
         switch backend.status {
         case .ready:
             break
@@ -670,8 +924,11 @@ final class AppModel {
             backend.ensureWorker()
             return
         }
+        guard takesLock() else { return }
         queue.removeFirst()
         guard let location = installed[job.model.id] else {
+            job.failure = "\(job.model.name) is no longer on disk."
+            releaseLockWhenIdle()
             alert = AppAlert(title: "Model not found", message: "\(job.model.name) is no longer on disk.")
             pump()
             return
@@ -702,13 +959,61 @@ final class AppModel {
             ))
         } catch {
             activeJob = nil
+            job.failure = error.localizedDescription
             alert = AppAlert(title: "Couldn’t start generating", message: error.localizedDescription, offersLog: true)
+        }
+    }
+
+    /// A generation in Draw Things: the queue's job runs there, in turn with the engine's, and lands
+    /// in the history as theirs do.
+    private func start(drawThings job: GenerationJob) {
+        queue.removeFirst()
+        // On a Mac below 64 GB that Draw Things shares, the engine's model leaves its memory to it,
+        // unless the engine has images of its own waiting (as Save memory is on by default there).
+        if LocalAppCatalog.shared.isOnThisMac(.drawThings), ProcessInfo.processInfo.physicalMemory < 64 << 30,
+           backend.loadedModelPath != nil, !queue.contains(where: { $0.model.family.runsInEngine }) {
+            freeMemory()
+        }
+        activeJob = job
+        job.phase = .starting
+        job.startedAt = Date()
+        job.serverTask = Task { [weak self] in
+            let outcome = await DrawThingsRun.generate(job) { job.apply($0) }
+            self?.finish(drawThings: job, outcome)
+        }
+    }
+
+    private func finish(drawThings job: GenerationJob, _ outcome: DrawThingsRun.Outcome) {
+        job.serverTask = nil
+        guard activeJob === job else { return }
+        switch outcome {
+        case .done(let width, let height, let seconds, let steps):
+            job.settle(steps: steps)
+            complete(job, with: WorkerEvent(event: "done", id: job.id.uuidString, width: width, height: height, seconds: seconds))
+        case .cancelled:
+            activeJob = nil
+            pump()
+        case .failed(let message):
+            activeJob = nil
+            job.failure = message
+            dropQueue(after: job)
+            let dropped = queue.count
+            queue.removeAll()
+            alert = AppAlert(
+                title: "Draw Things didn’t make the image",
+                message: message + (dropped > 0 ? "\n\nThe \(dropped) queued images were cancelled." : "")
+            )
+            queueChanged()
         }
     }
 
     private func handle(_ event: WorkerEvent) {
         if event.event == "load_failed" {
             preloadRequested = nil
+            return
+        }
+        if let describing, event.id == describing.id.uuidString {
+            handleDescription(event)
             return
         }
         guard let job = activeJob, event.id == nil || event.id == job.id.uuidString else { return }
@@ -750,6 +1055,8 @@ final class AppModel {
             pump()
         case "failed":
             activeJob = nil
+            job.failure = event.message ?? "Unknown error"
+            dropQueue(after: job)
             let dropped = queue.count
             queue.removeAll()
             alert = AppAlert(
@@ -785,6 +1092,7 @@ final class AppModel {
             let still = job.outputURL.deletingPathExtension().appendingPathExtension("png")
             if (try? SongWaveform.write(of: job.outputURL, to: still)) != nil { poster = still.lastPathComponent }
         }
+        if historyFilter.isActive { madeWhileFiltered.insert(job.id) }
         // The job's ID, so that a job being looked at stays in view as its image or clip.
         history.add(HistoryItem(
             id: job.id,
@@ -793,7 +1101,8 @@ final class AppModel {
             media: job.model.family.media,
             posterFileName: poster,
             modelID: job.model.id,
-            modelName: job.model.name,
+            // Draw Things' selected model as it was when the image was made.
+            modelName: ModelCatalog.drawThingsModel(id: job.model.id)?.name ?? job.model.name,
             request: request,
             seconds: event.seconds ?? job.startedAt.map { Date().timeIntervalSince($0) } ?? 0,
             peakMemory: event.peakMemory,
@@ -807,8 +1116,18 @@ final class AppModel {
         pump()
     }
 
+    /// The jobs queued behind one that failed are dropped with it: each says why.
+    private func dropQueue(after failed: GenerationJob) {
+        for job in queue { job.failure = "Not started: the \(failed.model.family.media.noun) queued before it failed." }
+    }
+
     private func backendCrashed(_ message: String) {
+        if let current = describing, !current.byLMStudio {
+            describing = nil
+            if !isBusy { alert = AppAlert(title: "The engine stopped", message: message, offersLog: true) }
+        }
         guard isBusy else { return }
+        for job in pendingJobs { job.failure = message }
         activeJob = nil
         queue.removeAll()
         queueChanged()
@@ -881,7 +1200,14 @@ final class AppModel {
         // The draft sits after them all: left of it is the last one, right of it nothing.
         if viewer == .draft, offset < 0 { return }
         let shown = displayedJob.map { ViewerSelection.job($0.id) } ?? displayedItem.map { .item($0.id) }
-        let current = viewer == .draft ? entries.count : shown.flatMap { entries.firstIndex(of: $0) } ?? entries.count
+        var current = viewer == .draft ? entries.count : shown.flatMap { entries.firstIndex(of: $0) } ?? entries.count
+        // An item the filter hides, still on show (picked before the search): a step goes to the
+        // nearest one the strip shows on that side, and none past the ends.
+        if let item = displayedItem, !entries.contains(.item(item.id)) {
+            let before = history.arranged(historyOrder).prefix { $0.id != item.id }.filter(stripShows).count
+            current = offset > 0 ? before : before - 1
+            guard entries.indices.contains(current - offset) else { return }
+        }
         switch entries[min(max(current - offset, 0), entries.count - 1)] {
         case .item(let id):
             if let item = history.item(withID: id) { select(item, undoManager: undoManager) }
@@ -894,22 +1220,30 @@ final class AppModel {
 
     /// Moves items to the Trash. The one on show gives way to its neighbor in the strip: the one on
     /// its right, which slides into its place, or else the one on its left. The controls on the left
-    /// stay as they are.
+    /// stay as they are. One the filter hides gives way to the nearest one the strip shows.
     func delete(_ items: [HistoryItem]) {
         let ids = Set(items.map(\.id))
-        let arranged = arrangedHistory
+        let arranged = history.arranged(historyOrder)
         if let shown = displayedItem, ids.contains(shown.id),
            let index = arranged.firstIndex(where: { $0.id == shown.id }) {
-            let right = arranged[(index + 1)...].first { !ids.contains($0.id) }
-            let left = arranged[..<index].last { !ids.contains($0.id) }
+            let right = arranged[(index + 1)...].first { !ids.contains($0.id) && stripShows($0) }
+            let left = arranged[..<index].last { !ids.contains($0.id) && stripShows($0) }
             viewer = (right ?? left).map { .item($0.id) } ?? .live
         }
         history.remove(ids)
     }
 
+    /// What Clear History moves to the Trash: all but the favorites, starred not to be lost.
+    var clearableHistory: [HistoryItem] {
+        history.items.filter { !$0.isFavorite }
+    }
+
+    /// All but the favorites goes, what the filter hides included (the dialog counts it all), and
+    /// the filter with it.
     func clearHistory() {
-        viewer = .live
-        history.removeAll()
+        if displayedItem?.isFavorite != true { viewer = .live }
+        historyFilter = HistoryFilter()
+        history.remove(Set(clearableHistory.map(\.id)))
     }
 
     /// A generation's prompt blocks, model and settings, as the controls should show them. Its seed
@@ -917,7 +1251,7 @@ final class AppModel {
     /// turning Random off makes the same one again.
     private func controls(from request: GenerationRequest, modelID: String, media: MediaKind)
         -> (settings: GenerationSettings, modelID: String) {
-        let model = models.first { $0.id == modelID }
+        let model = self.model(id: modelID)
         var updated = settings
         let isVideo = media == .video
         if model?.family.isUpscaler == true {
@@ -950,9 +1284,12 @@ final class AppModel {
             }
             // Only a generation that ran guidance on a model that takes a negative prompt says
             // which it had, none included; the others leave the field as it is.
-            if model?.supportsNegativePrompt(quality: request.quality == true) == true, request.guidance > 1 || request.quality == true {
+            if model?.supportsNegativePrompt(quality: request.quality == true) == true,
+               request.guidance > 1 || request.quality == true || model?.family == .drawThings {
                 updated.negativePrompt = request.negativePrompt ?? ""
             }
+            // Draw Things: how far the picture was changed.
+            if let strength = request.strength { updated.strength = strength }
             // LTX: the mode the clip was made in.
             if model?.family.isLTX == true {
                 updated.videoQuality = request.quality ?? false
@@ -967,11 +1304,20 @@ final class AppModel {
             updated.videoSeconds = min(max((Double(frames - 1) / Double(fps)).rounded(), GenerationSettings.videoDurations.lowerBound),
                                        GenerationSettings.videoDurations.upperBound)
         }
-        // A model that takes a reference image gets the generation's, or none; the others leave it.
+        // A model that takes a reference image gets the generation's (all of them), or none; the
+        // others leave it.
         if model?.family.takesReferenceImage == true {
-            updated.referenceImage = request.referenceImage.flatMap { name in
-                FileManager.default.fileExists(atPath: HistoryStore.referenceURL(name).path) ? name : nil
+            let references = request.referenceImages.filter { name in
+                FileManager.default.fileExists(atPath: HistoryStore.referenceURL(name).path)
             }
+            updated.referenceImage = references.first
+            updated.moreReferenceImages = Array(references.dropFirst())
+        }
+        // An image that started from a picture: how much it was let change; FLUX.2 Klein's picture,
+        // whether it was started from or edited.
+        if let family = model?.family, family.startsFromImage, request.referenceImage != nil {
+            if let strength = request.imageStrength { updated.imageChange = ((1 - strength) * 100).rounded() / 100 }
+            if family.editsReference { updated.startsFromReference = request.imageStrength != nil }
         }
         if model?.family.takesLastFrame == true {
             updated.lastFrameImage = request.lastFrameImage.flatMap { name in
@@ -991,9 +1337,11 @@ final class AppModel {
         if model?.family.supportsHalfPrecision == true {
             updated.halfPrecision = request.halfPrecision ?? false
         }
-        // And the LoRA: the generation's, or none, for a family that takes them.
-        if let family = model?.family, family.takesLoRAs {
-            updated.setLoRA(request.loras?.first, for: family)
+        // And the LoRAs: the generation's, or none, for a family that takes them.
+        if let model, model.family.takesLoRAs {
+            updated.setLoRAs(request.loras ?? [], for: model.family)
+        } else if let model, model.family == .drawThings {
+            updated.setDrawThingsLoRAs(request.loras ?? [], key: LocalAppCatalog.shared.drawThingsLoRAKey(of: model.id))
         }
         return (updated, model?.id ?? selectedModelID)
     }
@@ -1005,11 +1353,11 @@ final class AppModel {
         var initial = Self.initialSettings(for: model)
         initial.blocks = [PromptBlock(name: "")]
         replaceControls(with: initial, modelID: model?.id ?? selectedModelID, viewer: .draft,
-                        source: .draft, actionName: "Reset", undoManager: undoManager)
+                        source: .draft, overwritesDraft: true, actionName: "Reset", undoManager: undoManager)
     }
 
     /// Settings for a first launch: the model's steps and guidance, Save memory below 64 GB.
-    private static func initialSettings(for model: ModelDescriptor?) -> GenerationSettings {
+    static func initialSettings(for model: ModelDescriptor?) -> GenerationSettings {
         var initial = GenerationSettings()
         // At 1024 px with everything resident Ming-Image peaks at ~35 GB and Qwen-Image at
         // ~43 GB (~15 and ~21 GB with Save memory): below 64 GB the full-speed mode would swap.
@@ -1024,10 +1372,12 @@ final class AppModel {
     /// Puts other settings and another model in the controls, and shows `newViewer`, so that ⌘Z
     /// brings back what they replaced and what was shown: a click in the history, the "+" or Reset
     /// does not lose a prompt being written. Without the view's undo manager (a menu command), the
-    /// main window's, which exists while the app is active.
+    /// main window's, which exists while the app is active. `overwritesDraft`: the settings take the
+    /// place of the draft while a history item's are in the controls (Describe Image, Upscale,
+    /// Reset), so ⌘Z puts back the draft behind the "+" too.
     private func replaceControls(
         with new: GenerationSettings, modelID: String, viewer newViewer: ViewerSelection? = nil,
-        source newSource: ControlsSource? = nil, actionName: String, undoManager: UndoManager?
+        source newSource: ControlsSource? = nil, overwritesDraft: Bool = false, actionName: String, undoManager: UndoManager?
     ) {
         let previous = (settings: settings, modelID: selectedModelID, viewer: viewer, source: controlsSource)
         var shown = newViewer ?? viewer
@@ -1038,11 +1388,14 @@ final class AppModel {
         let source = newSource ?? controlsSource
         guard new != previous.settings || modelID != previous.modelID || shown != previous.viewer || source != previous.source
         else { return }
+        let previousDraft = overwritesDraft && source == .draft && previous.source != .draft ? draft : nil
         if let undoManager = undoManager ?? NSApp.mainWindow?.undoManager {
             undoManager.registerUndo(withTarget: self) { model in
                 MainActor.assumeIsolated {
                     model.replaceControls(with: previous.settings, modelID: previous.modelID, viewer: previous.viewer,
-                                          source: previous.source, actionName: actionName, undoManager: undoManager)
+                                          source: previous.source, overwritesDraft: overwritesDraft, actionName: actionName,
+                                          undoManager: undoManager)
+                    if let previousDraft { model.storeDraft(previousDraft.settings, modelID: previousDraft.modelID) }
                 }
             }
             undoManager.setActionName(actionName)
@@ -1053,6 +1406,18 @@ final class AppModel {
         selectedModelID = modelID
         settings = new
         viewer = shown
+    }
+
+    /// Puts `blocks` in the prompt in place of those of `before` as one step of Undo (LM Studio's
+    /// prompt, written into the controls as it came): ⌘Z brings the blocks back, the rest of the
+    /// settings staying as they are now.
+    func commitPrompt(_ blocks: [PromptBlock], replacing before: [PromptBlock], actionName: String, undoManager: UndoManager?) {
+        var restored = settings
+        restored.blocks = before
+        settings = restored
+        var new = settings
+        new.blocks = blocks
+        replaceControls(with: new, modelID: selectedModelID, actionName: actionName, undoManager: undoManager)
     }
 
     /// The upscaler, when the list has one.
@@ -1067,8 +1432,8 @@ final class AppModel {
             do {
                 var new = settings
                 new.referenceImage = try await HistoryStore.importReference(from: url)
-                replaceControls(with: new, modelID: model.id, viewer: .draft, source: .draft, actionName: "Upscale",
-                                undoManager: undoManager)
+                replaceControls(with: new, modelID: model.id, viewer: .draft, source: .draft, overwritesDraft: true,
+                                actionName: "Upscale", undoManager: undoManager)
             } catch {
                 alert = AppAlert(title: "Couldn’t use the image", message: error.localizedDescription)
             }
@@ -1091,4 +1456,199 @@ final class AppModel {
 
     func url(for item: HistoryItem) -> URL { history.url(for: item) }
     func posterURL(for item: HistoryItem) -> URL { history.posterURL(for: item) }
+
+    // MARK: Describe Image
+
+    /// Writes a prompt that describes the picture at `url` in place of the prompt, as A1111's Interrogate and
+    /// InvokeAI's Image to Prompt do: one block, its text coming in as the describer writes it, in the draft; ⌘Z brings
+    /// back what it replaced. LM Studio writes it while its server runs with a model that reads pictures, unless
+    /// Settings → Apps says otherwise; else the engine, with Qwen2.5-VL.
+    func describe(_ url: URL, undoManager: UndoManager? = nil) {
+        // LM Studio has the prompt until it is done.
+        guard !promptWriter.isWriting else { return }
+        describeUndoManager = undoManager
+        cancelDescription()
+        guard lmStudioDescriber != nil else { return describeInEngine(url) }
+        describeWithLMStudio(url)
+    }
+
+    /// LM Studio's description, its text coming in as it is written. Its server, seen before, may be off now: then
+    /// the engine describes the picture.
+    private func describeWithLMStudio(_ url: URL) {
+        let current = Description(picture: url, byLMStudio: true, phase: "encoding")
+        describing = current
+        describeTask = Task {
+            let answers = await LocalAppCatalog.shared.reaches(.lmStudio)
+            guard describing?.id == current.id else { return }
+            guard answers, let model = lmStudioDescriber else {
+                describing = nil
+                return describeInEngine(url)
+            }
+            var failure: String?
+            do {
+                var shownAt = Date.distantPast
+                let text = try await PromptWriter.describe(url, with: model) { [weak self] partial in
+                    // Ten times a second at most: each change of the settings is saved.
+                    guard let self, describing?.id == current.id, Date().timeIntervalSince(shownAt) >= 0.1 else { return }
+                    describing?.phase = "writing"
+                    writeDescription(partial)
+                    shownAt = Date()
+                }
+                if describing?.id == current.id { writeDescription(text) }
+            } catch is CancellationError {
+            } catch let error as URLError where error.code == .cancelled {
+            } catch {
+                failure = error.localizedDescription
+            }
+            // Stopped, or another description has taken its place.
+            guard describing?.id == current.id else { return }
+            describing = nil
+            describeTask = nil
+            if let failure { alert = AppAlert(title: "LM Studio didn’t describe the picture", message: failure) }
+        }
+    }
+
+    /// The engine's description, by Qwen2.5-VL. When it is not on the Mac yet, the user is asked to download it
+    /// first. A generation under way goes on: the engine describes the picture after it, and a generation started
+    /// meanwhile waits the second or two a description takes.
+    private func describeInEngine(_ url: URL) {
+        guard MemoryEstimate.describerPeak <= MemoryEstimate.available() else {
+            alert = AppAlert(
+                title: "Not enough memory to describe pictures",
+                message: "\(ModelCatalog.describer.name) needs about \(Int(MemoryEstimate.describerPeak)) GB of memory, more than this Mac’s \(MemoryEstimate.installed) GB can give."
+            )
+            return
+        }
+        guard describerLocation != nil else {
+            if downloads.progress(of: ModelCatalog.describer) != nil {
+                describeAfterDownload = url
+            } else {
+                describerOffer = url
+            }
+            return
+        }
+        describing = Description(picture: url)
+        sendDescription()
+    }
+
+    /// A generated image, or a clip's first frame.
+    func describe(_ item: HistoryItem, undoManager: UndoManager? = nil) {
+        describe(item.kind == .image ? url(for: item) : posterURL(for: item), undoManager: undoManager)
+    }
+
+    /// Sends the description waiting for the engine, starting the engine if it is not running.
+    private func sendDescription() {
+        guard var current = describing, !current.sent, !current.byLMStudio else { return }
+        switch backend.status {
+        case .ready:
+            break
+        case .starting, .checking:
+            return // onReady sends it
+        case .stopped, .failed:
+            backend.ensureWorker()
+            return
+        }
+        guard let location = describerLocation else {
+            describing = nil
+            return
+        }
+        guard takesLock() else { return }
+        do {
+            try backend.send(.describe(id: current.id, describerPath: location.path, image: current.picture))
+            current.sent = true
+            describing = current
+        } catch {
+            describing = nil
+            alert = AppAlert(title: "Couldn’t describe the picture", message: error.localizedDescription, offersLog: true)
+        }
+    }
+
+    /// Stops the description; what it wrote stays in the prompt, for ⌘Z to take back.
+    func cancelDescription() {
+        guard let describing else { return }
+        self.describing = nil
+        describeTask?.cancel()
+        describeTask = nil
+        if describing.sent { try? backend.send(.cancel(jobID: describing.id)) }
+    }
+
+    private func handleDescription(_ event: WorkerEvent) {
+        switch event.event {
+        case "phase":
+            describing?.phase = event.phase
+        case "text":
+            if let text = event.text { writeDescription(text) }
+        case "done":
+            if let text = event.text { writeDescription(text) }
+            describing = nil
+        case "cancelled":
+            describing = nil
+        case "failed":
+            describing = nil
+            alert = AppAlert(title: "Couldn’t describe the picture", message: event.message ?? "Unknown error", offersLog: true)
+        default:
+            break
+        }
+    }
+
+    /// The description so far, in the prompt. The first words replace the prompt with a block of their own, in the
+    /// draft, as one change that ⌘Z takes back; the next ones go into that block, as long as it is there: when other
+    /// settings took its place (an item of the history, ⌘Z), the description stops.
+    private func writeDescription(_ text: String) {
+        guard var current = describing, !text.isEmpty else { return }
+        guard let block = current.block else {
+            let block = PromptBlock(name: "", text: text)
+            current.block = block.id
+            describing = current
+            var new = settings
+            new.blocks = [block]
+            replaceControls(with: new, modelID: selectedModelID, viewer: .draft, source: .draft, overwritesDraft: true,
+                            actionName: "Describe Image", undoManager: describeUndoManager)
+            return
+        }
+        guard controlsSource == .draft, let index = settings.blocks.firstIndex(where: { $0.id == block }) else {
+            cancelDescription()
+            return
+        }
+        settings.blocks[index].text = text
+    }
+
+    /// The user agreed to download the describer: it downloads, then describes `picture`.
+    func downloadDescriber(then picture: URL?) {
+        describeAfterDownload = picture
+        describerOffer = nil
+        downloads.start(helper: ModelCatalog.describer, bytes: ModelCatalog.describerBytes, locator: locator)
+    }
+
+    func cancelDescriberDownload() {
+        describeAfterDownload = nil
+        downloads.cancel(helper: ModelCatalog.describer)
+        // What arrived stays, to resume from or to move to the Trash.
+        refreshInstalled()
+    }
+
+    private func describerDownloadFinished() {
+        refreshInstalled()
+        let picture = describeAfterDownload
+        describeAfterDownload = nil
+        if let failure = downloads.failure(of: ModelCatalog.describer) {
+            alert = AppAlert(title: "Couldn’t download \(ModelCatalog.describer.name)", message: failure, offersLog: true)
+        } else if let picture {
+            describe(picture, undoManager: describeUndoManager)
+        }
+    }
+
+    /// What the describer takes in the Hugging Face cache, partial downloads included.
+    var describerBytesOnDisk: Int64 { bytesOnDisk[ModelCatalog.describer.repo, default: 0] }
+
+    /// Moves the describer to the Trash (Settings → Models): the next description downloads it again.
+    func trashDescriber() {
+        guard downloads.progress(of: ModelCatalog.describer) == nil, describing == nil else { return }
+        do {
+            try FileManager.default.trashItem(at: locator.repoFolder(ModelCatalog.describer.repo), resultingItemURL: nil)
+        } catch {
+            alert = AppAlert(title: "Couldn’t move \(ModelCatalog.describer.name) to the Trash", message: error.localizedDescription)
+        }
+        refreshInstalled()
+    }
 }

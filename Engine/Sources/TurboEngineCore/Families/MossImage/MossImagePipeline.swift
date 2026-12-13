@@ -7,7 +7,7 @@ import MLXNN
 /// block 22 skipped, as `MOSSImagePipeline` does by default. Reads the diffusers folders of
 /// OpenMOSS's repositories (and their byte-identical `mlx-community/MOSS-Image-*-bf16` mirrors),
 /// quantizing the transformer and the text encoder on loading when asked.
-public final class MossImageModel: PreviewingFamilyModel {
+public final class MossImageModel: PreviewingFamilyModel, LoRAAdaptable {
     public let config: MossImageConfig
     public let modelPath: URL
     public let vae: Flux2VAE
@@ -21,6 +21,10 @@ public final class MossImageModel: PreviewingFamilyModel {
     private let loadingBits: Int?
     private var prompter: Qwen3Prompter?
     private var promptCache: [String: MLXArray] = [:]
+    public let loras = LoRAAdapters(table: .moss)
+    /// The transformer, nil once Save memory has released it: `transformer` puts the LoRAs back on
+    /// the one it reads again.
+    public var adaptedModule: Module? { residentTransformer }
 
     /// Loads the checkpoint at `modelPath`. `quantize` (4, 6, 8) applies to the transformer's and the
     /// text encoder's linears and embeddings, in groups of 64; the weights otherwise keep the dtype
@@ -60,11 +64,12 @@ public final class MossImageModel: PreviewingFamilyModel {
         return transformer
     }
 
-    /// The transformer, read again if Save memory had released it.
+    /// The transformer, read again (its LoRAs with it) if Save memory had released it.
     public var transformer: MossImageTransformer {
         get throws {
             if let residentTransformer { return residentTransformer }
             let transformer = try Self.loadTransformer(modelPath: modelPath, config: config, quantize: loadingBits)
+            for line in try loras.reapply(on: transformer) { Emitter.shared.log(line + " (again, on the reloaded transformer)") }
             residentTransformer = transformer
             return transformer
         }

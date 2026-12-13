@@ -53,6 +53,7 @@ let ported: [(name: String, url: String, use: String)] = [
     ("ltx-2-mlx", "https://github.com/dgrauet/ltx-2-mlx", "LTX-2.3, video and sound"),
     ("SenseNova-U1", "https://github.com/OpenSenseNova/SenseNova-U1", "SenseNova-U1.5, from SenseTime's own code"),
     ("MOSS-Image", "https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT", "MOSS-Image, from OpenMOSS's own pipeline"),
+    ("Ideogram", "https://github.com/ideogram-oss/ideogram4.6", "Ideogram 4.6, from Ideogram's own code; its weights come under their own license"),
     ("Idol", "https://github.com/speridlabs/idol-sdk", "Idol, from Sperid Labs' own code (idol-sdk)"),
     ("BiRefNet", "https://github.com/ZhengPeng7/BiRefNet", "the cutout of the picture Idol makes an object of"),
     ("DINOv3", "https://github.com/facebookresearch/dinov3", "DINOv3 ViT-H+/16, which reads Idol's picture; its weights come under this license"),
@@ -63,10 +64,16 @@ let ported: [(name: String, url: String, use: String)] = [
     ("diffusers", "https://github.com/huggingface/diffusers", "MiniMax-Music3's prompt, from the official integration"),
     ("MOSS-TTS", "https://github.com/OpenMOSS/MOSS-TTS", "MOSS-SoundEffect, from OpenMOSS's own pipeline (moss_soundeffect_v2)"),
     ("ftfy", "https://github.com/rspeer/python-ftfy", "MOSS-SoundEffect's prompt cleaning, which follows its fixes"),
+    ("mlx-vlm", "https://github.com/Blaizzy/mlx-vlm", "Describe Image's Qwen2.5-VL, from its MLX port"),
     ("mlx-lm", "https://github.com/ml-explore/mlx-lm", "the mixture-of-experts layers and the gated delta rule's kernel"),
     ("mlx-swift-lm", "https://github.com/ml-explore/mlx-swift-lm", "the mixture-of-experts layers"),
     ("Pillow", "https://github.com/python-pillow/Pillow", "its bicubic and Lanczos resizes, for the pictures edits start from"),
     ("tokenizers", "https://github.com/huggingface/tokenizers", "the tokenizer, which follows its BPE"),
+]
+
+// The app's own code written after other projects' code: Engine/Licenses/<name>.txt too.
+let appPorted: [(name: String, url: String, use: String)] = [
+    ("fpzip", "https://github.com/LLNL/fpzip", "reading Draw Things' pictures when it packs them"),
 ]
 
 /// The packages a Package.resolved pins, with their licenses in `checkouts`.
@@ -105,7 +112,8 @@ let bundled: [Component] = [
 var text = """
     Turbo MLX: acknowledgements
 
-    Turbo MLX is free software under the MIT License, © 2026 Stefano Rinaldo:
+    Turbo MLX is © 2026 Stefano Rinaldo. Its source code is available under the
+    MIT License with the Commons Clause, which does not allow selling it:
     https://github.com/rinste/turbo-mlx
 
     It is built on open-source software; thank you to its authors. The models
@@ -117,6 +125,10 @@ var text = """
 
     """
 for project in ported {
+    text += "  \(project.name): \(project.use)\n    \(project.url)\n"
+}
+text += "\nThe app's own Swift code follows:\n\n"
+for project in appPorted {
     text += "  \(project.name): \(project.use)\n    \(project.url)\n"
 }
 // Data rather than code: the engine's resource bundle carries SeedVR2's text embedding, which is
@@ -140,7 +152,7 @@ var apacheUsers: [String] = []
 var notices: [(String, String)] = []
 var sections: [(String, String)] = []
 
-for project in ported {
+for project in ported + appPorted {
     let license = read("Engine/Licenses/\(project.name).txt")
     if isApache(license) {
         // Written out once below with the packages under it.

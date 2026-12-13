@@ -35,7 +35,8 @@ struct ControlPanel: View {
                     let quality = app.settings.fullPipeline(for: model)
                     PromptSection(settings: $app.settings, focus: $focusedBlock)
                     if model.supportsNegativePrompt(quality: quality) {
-                        NegativePromptSection(settings: $app.settings, hasOwnDefault: quality)
+                        NegativePromptSection(settings: $app.settings, hasOwnDefault: quality,
+                                              guided: model.supportsGuidance(quality: quality))
                     }
                     FormatSection(settings: $app.settings, family: model.family)
                     if model.family.media == .video {
@@ -87,7 +88,7 @@ private struct ResetButton: View {
 
 // MARK: - Model
 
-/// The model the main button generates with, right above it: the picker, the LoRA under it, what
+/// The model the main button generates with, right above it: the picker, the LoRAs under it, what
 /// the model is for, and whether it's downloaded and in memory.
 private struct ModelSelection: View {
     @Environment(AppModel.self) private var app
@@ -108,9 +109,10 @@ private struct ModelSelection: View {
                         section("3D") { $0.family.media == .model3D },
                         section("Music") { $0.family.isSong },
                         section("Sound Effects") { $0.family.media == .audio && !$0.family.isSong },
+                        drawThingsSection,
                     ].filter { !$0.entries.isEmpty },
                     selection: $app.selectedModelID,
-                    help: "A picture: the model also takes a reference image. Lines: it works from the prompt alone. A small arrow: not downloaded yet."
+                    help: "A picture: the model also takes a reference image. Lines: it works from the prompt alone. A small arrow: not downloaded yet. Draw Things’ models are grey while its API Server is off."
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
                 ResetButton()
@@ -119,9 +121,11 @@ private struct ModelSelection: View {
             }
 
             if let model = app.selectedModel {
-                // The LoRA goes with the model, right under its picker.
+                // The LoRAs go with the model, right under its picker.
                 if model.family.takesLoRAs {
-                    LoRARow(model: model)
+                    LoRARows(model: model)
+                } else if model.family == .drawThings {
+                    DrawThingsLoRARows(model: model)
                 }
                 // A line limit, not fixedSize: this bar does not scroll, and a text sized for any
                 // width asks for one character per line when the window measures its minimum
@@ -130,6 +134,12 @@ private struct ModelSelection: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
+                if let notice = model.family.usageNotice {
+                    Label(notice, systemImage: "exclamationmark.shield")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                }
                 ModelStatusRow(model: model)
                 MemoryWarning(model: model)
             }
@@ -144,11 +154,25 @@ private struct ModelSelection: View {
             ModelPopUp.Entry(
                 id: model.id, name: model.shortName != model.name ? model.shortName : model.name,
                 badge: model.shortName != model.name ? model.memoryLabel : nil,
-                icon: ModelIcon.image(takesPicture: model.family.takesReferenceImage, installed: app.isInstalled(model)),
+                // Starting from a picture is an option of models made for text: they keep the text icon.
+                icon: ModelIcon.image(takesPicture: model.family.takesReferenceImage
+                                          && (model.family.editsReference || !model.family.startsFromImage),
+                                      installed: app.isInstalled(model)),
                 installed: app.isInstalled(model)
             )
         }
         return ModelPopUp.Section(title: title, entries: entries)
+    }
+
+    /// Draw Things' models, by the app's name: grey, without the arrow of a download, while its
+    /// server does not answer.
+    private var drawThingsSection: ModelPopUp.Section {
+        let reachable = LocalAppCatalog.shared.isReachable(.drawThings)
+        let entries = app.drawThingsModels.map { model in
+            ModelPopUp.Entry(id: model.id, name: model.name, badge: nil,
+                             icon: ModelIcon.image(takesPicture: true, installed: reachable, downloads: false), installed: reachable)
+        }
+        return ModelPopUp.Section(title: LocalApp.drawThings.title, entries: entries)
     }
 }
 
@@ -272,8 +296,9 @@ final class UpwardPopUpButton: NSPopUpButton {
 private enum ModelIcon {
     private static var cache: [String: NSImage] = [:]
 
-    static func image(takesPicture: Bool, installed: Bool) -> NSImage {
-        let key = "\(takesPicture)-\(installed)"
+    /// `downloads` false: a model of another app, grey while that app does not answer, with no arrow.
+    static func image(takesPicture: Bool, installed: Bool, downloads: Bool = true) -> NSImage {
+        let key = "\(takesPicture)-\(installed)-\(downloads)"
         if let cached = cache[key] { return cached }
         func symbol(_ name: String, size: CGFloat, weight: NSFont.Weight = .regular) -> NSImage {
             let configuration = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
@@ -286,7 +311,10 @@ private enum ModelIcon {
         let image = NSImage(size: size, flipped: false) { rect in
             base.draw(in: NSRect(x: (slot - base.size.width) / 2, y: (rect.height - base.size.height) / 2,
                                  width: base.size.width, height: base.size.height))
-            if !installed {
+            if !installed, !downloads {
+                NSColor.secondaryLabelColor.set()
+                rect.fill(using: .sourceAtop)
+            } else if !installed {
                 // The arrow in the lower right corner, cut out of the symbol under it.
                 let corner = NSRect(x: rect.maxX - badge.size.width, y: 0, width: badge.size.width, height: badge.size.height)
                 NSGraphicsContext.current?.compositingOperation = .clear
@@ -301,7 +329,8 @@ private enum ModelIcon {
         }
         // A downloaded model's icon is a template, tinted by the menu like its own symbols.
         image.isTemplate = installed
-        image.accessibilityDescription = (takesPicture ? "Takes a reference image" : "Prompt only") + (installed ? "" : ", not downloaded")
+        image.accessibilityDescription = (takesPicture ? "Takes a reference image" : "Prompt only")
+            + (installed ? "" : downloads ? ", not downloaded" : ", not running")
         cache[key] = image
         return image
     }
@@ -355,7 +384,9 @@ private struct ModelStatusRow: View {
     let model: ModelDescriptor
 
     var body: some View {
-        if let progress = app.downloads.active[model.id] {
+        if !model.family.runsInEngine {
+            DrawThingsStatusRow(model: model)
+        } else if let progress = app.downloads.active[model.id] {
             DownloadProgressView(model: model, progress: progress)
         } else if app.isInstalled(model) {
             HStack(spacing: 8) {
@@ -393,6 +424,59 @@ private struct ModelStatusRow: View {
 
     private var footnote: String {
         [model.sizeBytes.map(Format.bytes), model.license].compactMap(\.self).joined(separator: " · ")
+    }
+}
+
+/// Whether Draw Things answers, by which protocol and where, and what to do when it does not.
+private struct DrawThingsStatusRow: View {
+    @Environment(\.openSettings) private var openSettings
+    let model: ModelDescriptor
+
+    var body: some View {
+        let apps = LocalAppCatalog.shared
+        let app = LocalApp.drawThings
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                switch apps.status[app] ?? .unknown {
+                case .reachable:
+                    Label("Draw Things is ready", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                case .unreachable:
+                    Label("Draw Things isn’t running", systemImage: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                case .unknown:
+                    Label("Looking for Draw Things…", systemImage: "circle.dotted")
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Settings…") { SettingsTab.open(.apps, with: openSettings) }
+                    .help("Draw Things’ address and what to turn on there: Settings › Apps")
+            }
+            .font(.callout)
+            if let note {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+            }
+        }
+    }
+
+    private var note: String? {
+        let apps = LocalAppCatalog.shared
+        let address = apps.address(of: .drawThings)
+        switch apps.status[.drawThings] ?? .unknown {
+        case .unreachable:
+            return "Turn on API Server in Draw Things’ settings (HTTP or gRPC), at \(address)."
+        case .unknown:
+            return nil
+        case .reachable where apps.drawThingsProtocol == .grpc:
+            if apps.drawThingsNeedsSecret { return "Its API Server asks for a shared secret: enter it in Settings › Apps." }
+            return "Over gRPC at \(address): each step shows as it goes, and Stop ends the generation."
+        case .reachable:
+            if model.id == DrawThings.modelId, apps.drawThingsModel == nil { return DrawThings.noModel }
+            return "Over HTTP at \(address), with the settings chosen in Draw Things. Its other protocol, gRPC, lists every model here."
+        }
     }
 }
 
@@ -459,12 +543,16 @@ private struct DownloadProgressView: View {
 
 private struct ModelMenu: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.openSettings) private var openSettings
     @Binding var showsAddModel: Bool
     @State private var modelToTrash: ModelDescriptor?
 
     var body: some View {
         Menu {
-            if let model = app.selectedModel {
+            if let model = app.selectedModel, !model.family.runsInEngine {
+                Button("Draw Things Settings…") { SettingsTab.open(.apps, with: openSettings) }
+                Divider()
+            } else if let model = app.selectedModel {
                 if let url = model.webURL {
                     Link("Open on Hugging Face", destination: url)
                 }
@@ -485,7 +573,10 @@ private struct ModelMenu: View {
                 Divider()
             }
             Button("Add Model…") { showsAddModel = true }
-            Button("Refresh Model Status") { app.refreshInstalled() }
+            Button("Refresh Model Status") {
+                app.refreshInstalled()
+                LocalAppCatalog.shared.refreshAll()
+            }
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -499,10 +590,25 @@ private struct ModelMenu: View {
 
 // MARK: - LoRA
 
-/// The LoRA the model generates with, under it: one of the LoRAs added before or a file added now
-/// (picked, or dropped on the row), and how strongly it applies; under them the words its training
-/// captions used, which a click puts in the prompt.
-private struct LoRARow: View {
+/// The label of a LoRA row: "LoRA:" on the first, as wide as "Model:" above so that the pickers
+/// start together, and nothing on the rows after it.
+private struct LoRALabel: View {
+    let shown: Bool
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Text("Model:").hidden()
+            if shown { Text("LoRA:") }
+        }
+    }
+}
+
+/// The LoRAs the model generates with, under it, up to `LoRAChoice.maxCount` together: a row each,
+/// with its picker (one of the LoRAs added before, or a file added now) and how strongly it
+/// applies, and under it the words its training captions used, which a click puts in the prompt;
+/// then, while the model takes more, a row that adds one (None, while there is none). A file
+/// dropped on the rows goes after the others.
+private struct LoRARows: View {
     @Environment(AppModel.self) private var app
     let model: ModelDescriptor
     /// What adding a file came to, until the next choice.
@@ -511,29 +617,34 @@ private struct LoRARow: View {
     @State private var isTargeted = false
 
     var body: some View {
-        let state = app.loraState(for: model)
+        let choices = app.settings.loras(for: model.family)
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                // As wide as "Model:" above, so the two pickers start together.
-                ZStack(alignment: .leading) {
-                    Text("Model:").hidden()
-                    Text("LoRA:")
+            ForEach(Array(choices.enumerated()), id: \.element.file) { index, choice in
+                HStack(spacing: 8) {
+                    LoRALabel(shown: index == 0)
+                    LoRAMenu(model: model, current: choice, chosen: choices, add: { chooseFile(replacing: choice) }, use: use)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    LoRAStrength(choice: choice, set: setScale)
                 }
-                LoRAMenu(model: model, add: chooseFile, choose: { message = nil })
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if let choice = app.settings.lora(for: model.family) {
-                    Slider(value: scale(of: choice), in: LoRAChoice.scaleRange)
-                        .controlSize(.small)
-                        .frame(width: 96)
-                        .help("How strongly the LoRA applies: 1 as it was trained, less to tone it down, more to push it further.")
-                        .accessibilityLabel("LoRA strength")
-                    Text(choice.scale, format: .number.precision(.fractionLength(2)))
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
+                caption(app.loraState(of: choice, for: model))
+            }
+            if choices.count < LoRAChoice.maxCount {
+                HStack(spacing: 8) {
+                    LoRALabel(shown: choices.isEmpty)
+                    LoRAMenu(model: model, current: nil, chosen: choices, add: { chooseFile(replacing: nil) }, use: use)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            caption(state)
+            Group {
+                if isAdding {
+                    Text("Adding the LoRA…")
+                } else if let message {
+                    Text(message)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(2) // in the bar: see ModelSelection
         }
         .padding(isTargeted ? 4 : 0)
         .background {
@@ -543,7 +654,7 @@ private struct LoRARow: View {
             guard let provider = providers.first, provider.canLoadObject(ofClass: URL.self) else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 guard let url else { return }
-                Task { @MainActor in await add(url) }
+                Task { @MainActor in await add(url, replacing: nil) }
             }
             return true
         }
@@ -553,56 +664,63 @@ private struct LoRARow: View {
         }
     }
 
+    /// What a LoRA's file says: the words it was trained on, or why it can't be used.
     @ViewBuilder
     private func caption(_ state: AppModel.LoRAState) -> some View {
         Group {
-            if isAdding {
-                Text("Adding the LoRA…").foregroundStyle(.secondary)
-            } else if let message {
-                Text(message).foregroundStyle(.secondary)
-            } else {
-                switch state {
-                case .ready(_, let entry):
-                    if let words = entry.info?.triggerWords, !words.isEmpty {
-                        TriggerWords(words: words)
-                    }
-                case .missing:
-                    Label("No longer among your LoRAs.", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                case .mismatch(_, let base):
-                    Label("Made for \(base.displayName), not this model.", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                case .none:
-                    EmptyView()
+            switch state {
+            case .ready(_, let entry):
+                if let words = entry.info?.triggerWords, !words.isEmpty {
+                    TriggerWords(words: words)
                 }
+            case .missing:
+                Label("No longer among your LoRAs.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            case .mismatch(_, let base):
+                Label("Made for \(base.displayName), not this model.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
             }
         }
         .font(.caption)
         .lineLimit(2) // in the bar: see ModelSelection
     }
 
-    private func scale(of choice: LoRAChoice) -> Binding<Double> {
-        Binding {
-            choice.scale
-        } set: { value in
-            var updated = choice
-            updated.scale = (value * 20).rounded() / 20
-            app.settings.setLoRA(updated, for: model.family)
+    /// Puts a LoRA of the library in place of `choice`, at its strength, or (no `choice`) after the
+    /// others, as trained; no file takes `choice` off, and those after it move up.
+    private func use(_ file: String?, replacing choice: LoRAChoice?) {
+        message = nil
+        var choices = app.settings.loras(for: model.family)
+        let index = choice.flatMap { choice in choices.firstIndex { $0.file == choice.file } }
+        if let file {
+            let chosen = LoRAChoice(file: file, scale: choice?.scale ?? 1)
+            if let index { choices[index] = chosen } else { choices.append(chosen) }
+        } else if let index {
+            choices.remove(at: index)
         }
+        app.settings.setLoRAs(choices, for: model.family)
     }
 
-    private func chooseFile() {
+    /// Keeps a LoRA at its new strength.
+    private func setScale(_ updated: LoRAChoice) {
+        var choices = app.settings.loras(for: model.family)
+        guard let index = choices.firstIndex(where: { $0.file == updated.file }) else { return }
+        choices[index] = updated
+        app.settings.setLoRAs(choices, for: model.family)
+    }
+
+    private func chooseFile(replacing choice: LoRAChoice?) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "safetensors") ?? .data]
         panel.allowsMultipleSelection = false
         panel.message = "Choose a LoRA for \(model.family.displayName) (a .safetensors file)"
         panel.prompt = "Add"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { await add(url) }
+        Task { await add(url, replacing: choice) }
     }
 
-    /// Adds the file to the LoRAs and, when it is for this model, chooses it.
-    private func add(_ url: URL) async {
+    /// Adds the file to the LoRAs and, when it is for this model, puts it in place of `choice`, or
+    /// after the others while the model takes more: once, a LoRA being on a model or not.
+    private func add(_ url: URL, replacing choice: LoRAChoice?) async {
         let name = url.deletingPathExtension().lastPathComponent
         do {
             // A LoRA for a model the app does not run is not worth a copy.
@@ -618,37 +736,55 @@ private struct LoRARow: View {
                 message = "Added to your LoRAs. It’s for \(base.displayName): choose that model to use it."
                 return
             }
-            message = nil
-            let scale = app.settings.lora(for: model.family)?.scale ?? 1
-            app.settings.setLoRA(LoRAChoice(file: entry.file, scale: scale), for: model.family)
+            let choices = app.settings.loras(for: model.family)
+            if entry.file != choice?.file, choices.contains(where: { $0.file == entry.file }) {
+                message = "\(entry.name) is already one of this model’s LoRAs."
+                return
+            }
+            if choice == nil, choices.count >= LoRAChoice.maxCount {
+                message = "Added to your LoRAs. A model takes \(LoRAChoice.maxCount) at once: choose None on one to make room."
+                return
+            }
+            use(entry.file, replacing: choice)
         } catch {
             message = "Couldn’t add \(name): \(error.localizedDescription)"
         }
     }
 }
 
-/// The LoRA picker: None, the LoRAs this model can use, those for other models (shown, not
-/// chosen), then adding a file and the folder they are kept in.
+/// A LoRA row's picker: None (the row's LoRA taken off), the LoRAs this model can use (one already
+/// on another row is not chosen twice), those for other models (shown, not chosen), then adding a
+/// file and the folder they are kept in. On the row that adds one, None only while the model has
+/// no LoRA.
 private struct LoRAMenu: View {
     @Environment(AppModel.self) private var app
     let model: ModelDescriptor
+    /// The row's LoRA; nil on the row that adds one.
+    let current: LoRAChoice?
+    /// The model's LoRAs, every row's.
+    let chosen: [LoRAChoice]
     let add: () -> Void
-    let choose: () -> Void
+    /// Puts a LoRA of the library (nil: none) in place of the row's, or after the others.
+    let use: (_ file: String?, _ replacing: LoRAChoice?) -> Void
     @State private var toTrash: LoRALibrary.Entry?
 
     var body: some View {
-        let current = app.settings.lora(for: model.family)
         let entries = app.loraLibrary.entries
         let usable = entries.filter { $0.info?.base.fits(model) != false }
         let others = entries.filter { $0.info?.base.fits(model) == false }
+        let elsewhere = Set(chosen.map(\.file)).subtracting([current?.file].compactMap { $0 })
+        let offersNone = current != nil || chosen.isEmpty
         Menu {
-            Toggle("None", isOn: Binding(get: { current == nil }, set: { if $0 { select(nil) } }))
+            if offersNone {
+                Toggle("None", isOn: Binding(get: { current == nil }, set: { if $0 { use(nil, current) } }))
+            }
             if !usable.isEmpty {
-                Divider()
+                if offersNone { Divider() }
                 ForEach(usable) { entry in
-                    Toggle(isOn: Binding(get: { current?.file == entry.file }, set: { if $0 { select(entry) } })) {
+                    Toggle(isOn: Binding(get: { current?.file == entry.file }, set: { if $0 { use(entry.file, current) } })) {
                         Text(entry.name)
                     }
+                    .disabled(elsewhere.contains(entry.file))
                 }
             }
             if !others.isEmpty {
@@ -672,21 +808,26 @@ private struct LoRAMenu: View {
                 Button("Move “\(entry.name)” to Trash…") { toTrash = entry }
             }
         } label: {
-            Text(current?.name ?? "None")
+            Text(current?.name ?? (chosen.isEmpty ? "None" : "Add LoRA"))
                 .foregroundStyle(current == nil ? .secondary : .primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
-        .help("A LoRA adds what it was trained on (a person, an object, a style) to the model's images. Drop a .safetensors file here to add one.")
-        .accessibilityLabel("LoRA")
+        .help(current == nil && !chosen.isEmpty
+              ? "Another LoRA, on top of the others: each adds what it was trained on, at its own strength. Up to \(LoRAChoice.maxCount) at once."
+              : "A LoRA adds what it was trained on (a person, an object, a style) to the model's images. Drop a .safetensors file here to add one.")
+        .accessibilityLabel(current == nil && !chosen.isEmpty ? "Add LoRA" : "LoRA")
         .confirmationDialog(
             "Move “\(toTrash?.name ?? "")” to the Trash?", isPresented: Binding(get: { toTrash != nil }, set: { if !$0 { toTrash = nil } })
         ) {
             Button("Move to Trash", role: .destructive) {
                 if let entry = toTrash {
                     try? app.loraLibrary.remove(entry.file)
-                    for family in ModelFamily.allCases where app.settings.lora(for: family)?.file == entry.file {
-                        app.settings.setLoRA(nil, for: family)
+                    for family in ModelFamily.allCases {
+                        let kept = app.settings.loras(for: family)
+                        if kept.contains(where: { $0.file == entry.file }) {
+                            app.settings.setLoRAs(kept.filter { $0.file != entry.file }, for: family)
+                        }
                     }
                 }
                 toTrash = nil
@@ -695,11 +836,191 @@ private struct LoRAMenu: View {
             Text("Images made with it keep it in their settings, but can't be made again until it is added back.")
         }
     }
+}
 
-    private func select(_ entry: LoRALibrary.Entry?) {
-        choose()
-        let scale = app.settings.lora(for: model.family)?.scale ?? 1
-        app.settings.setLoRA(entry.map { LoRAChoice(file: $0.file, scale: scale) }, for: model.family)
+/// How strongly a LoRA applies: a slider and its value.
+private struct LoRAStrength: View {
+    let choice: LoRAChoice
+    /// Keeps the LoRA at its new strength.
+    let set: (LoRAChoice) -> Void
+
+    var body: some View {
+        Slider(value: scale, in: LoRAChoice.scaleRange)
+            .controlSize(.small)
+            .frame(width: 96)
+            .help("How strongly the LoRA applies: 1 as it was trained, less to tone it down, more to push it further.")
+            .accessibilityLabel("\(choice.name) strength")
+        Text(choice.scale, format: .number.precision(.fractionLength(2)))
+            .font(.callout.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .frame(width: 34, alignment: .trailing)
+    }
+
+    private var scale: Binding<Double> {
+        Binding {
+            choice.scale
+        } set: { value in
+            var updated = choice
+            updated.scale = (value * 20).rounded() / 20
+            set(updated)
+        }
+    }
+}
+
+// MARK: - Draw Things' LoRA
+
+/// The LoRAs a model of Draw Things makes the image with, under it. Over gRPC, where each request
+/// names its LoRAs, up to `LoRAChoice.maxCount` of those downloaded in Draw Things (its server
+/// lists them with its models), a row each with how strongly it applies and the words it was
+/// trained on, then a row that adds one while there is room: each family of models keeps its
+/// own, so a model of another family starts at None. Over HTTP, where the image is made with the
+/// LoRAs selected in Draw Things, those, as its server says them.
+private struct DrawThingsLoRARows: View {
+    @Environment(AppModel.self) private var app
+    let model: ModelDescriptor
+
+    var body: some View {
+        let apps = LocalAppCatalog.shared
+        let choices = app.drawThingsLoRAs(for: model)
+        VStack(alignment: .leading, spacing: 4) {
+            if apps.drawThingsProtocol == .grpc {
+                ForEach(Array(choices.enumerated()), id: \.element.file) { index, choice in
+                    HStack(spacing: 8) {
+                        LoRALabel(shown: index == 0)
+                        DrawThingsLoRAMenu(model: model, current: choice, chosen: choices, use: use)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        LoRAStrength(choice: choice, set: setScale)
+                    }
+                    caption(choice)
+                }
+                if choices.count < LoRAChoice.maxCount {
+                    HStack(spacing: 8) {
+                        LoRALabel(shown: choices.isEmpty)
+                        DrawThingsLoRAMenu(model: model, current: nil, chosen: choices, use: use)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    LoRALabel(shown: true)
+                    Text(selectedThere)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help("Over HTTP, Draw Things makes the image with the LoRAs selected in it. Turn its API Server to gRPC to choose them here.")
+                }
+            }
+        }
+    }
+
+    /// "As set in Draw Things", then the LoRAs its HTTP server says are selected (a long name is
+    /// cut at its end, the words before it stay).
+    private var selectedThere: String {
+        let apps = LocalAppCatalog.shared
+        let selected = apps.drawThingsSelectedLoRAs.map { "\(apps.drawThingsLoRA(file: $0.file).name) \($0.scaleLabel)" }
+        return selected.isEmpty ? "As set in Draw Things" : "As set in Draw Things: " + selected.joined(separator: ", ")
+    }
+
+    @ViewBuilder
+    private func caption(_ choice: LoRAChoice) -> some View {
+        let apps = LocalAppCatalog.shared
+        let lora = apps.drawThingsLoRA(file: choice.file)
+        Group {
+            if apps.drawThingsLists, !apps.drawThingsLoRAs.contains(where: { $0.file == choice.file }) {
+                Label("Draw Things doesn’t list it now.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else if let own = apps.drawThingsModel(of: model.id), lora.fits(own) == false {
+                Label("Made for \(apps.drawThingsFamily(lora.version) ?? "another model"), not this model.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else if !lora.triggerWords.isEmpty {
+                TriggerWords(words: lora.triggerWords)
+            }
+        }
+        .font(.caption)
+        .lineLimit(2) // in the bar: see ModelSelection
+    }
+
+    /// Puts a LoRA of Draw Things' in place of `choice`, at its strength, or (no `choice`) after
+    /// the others, at the strength Draw Things gives it; none takes `choice` off.
+    private func use(_ lora: DrawThingsLoRA?, replacing choice: LoRAChoice?) {
+        let key = LocalAppCatalog.shared.drawThingsLoRAKey(of: model.id)
+        var choices = app.settings.drawThingsLoRAs(key: key)
+        let index = choice.flatMap { choice in choices.firstIndex { $0.file == choice.file } }
+        if let lora {
+            let scale = choice?.scale
+                ?? lora.weight.map { min(max($0, LoRAChoice.scaleRange.lowerBound), LoRAChoice.scaleRange.upperBound) } ?? 1
+            let chosen = LoRAChoice(file: lora.file, scale: scale)
+            if let index { choices[index] = chosen } else { choices.append(chosen) }
+        } else if let index {
+            choices.remove(at: index)
+        }
+        app.settings.setDrawThingsLoRAs(choices, key: key)
+    }
+
+    private func setScale(_ updated: LoRAChoice) {
+        let key = LocalAppCatalog.shared.drawThingsLoRAKey(of: model.id)
+        var choices = app.settings.drawThingsLoRAs(key: key)
+        guard let index = choices.firstIndex(where: { $0.file == updated.file }) else { return }
+        choices[index] = updated
+        app.settings.setDrawThingsLoRAs(choices, key: key)
+    }
+}
+
+/// A row's picker of Draw Things' LoRAs: None (the row's LoRA taken off), those made for the
+/// model's family or that do not say (one already on another row is not chosen twice), those for
+/// other families (shown with their family, not chosen). On the row that adds one, None only
+/// while the model has no LoRA.
+private struct DrawThingsLoRAMenu: View {
+    let model: ModelDescriptor
+    /// The row's LoRA; nil on the row that adds one.
+    let current: LoRAChoice?
+    /// The model's LoRAs, every row's.
+    let chosen: [LoRAChoice]
+    let use: (_ lora: DrawThingsLoRA?, _ replacing: LoRAChoice?) -> Void
+
+    var body: some View {
+        let apps = LocalAppCatalog.shared
+        let own = apps.drawThingsModel(of: model.id)
+        let loras = apps.drawThingsLoRAs
+        let usable = loras.filter { own.map($0.fits) != false }
+        let others = loras.filter { own.map($0.fits) == false }
+        let elsewhere = Set(chosen.map(\.file)).subtracting([current?.file].compactMap { $0 })
+        let offersNone = current != nil || chosen.isEmpty
+        Menu {
+            if offersNone {
+                Toggle("None", isOn: Binding(get: { current == nil }, set: { if $0 { use(nil, current) } }))
+            }
+            if loras.isEmpty {
+                Divider()
+                Text(apps.drawThingsLists ? "No LoRA downloaded in Draw Things" : "Draw Things lists its LoRAs with Enable Model Browsing on")
+            }
+            if !usable.isEmpty {
+                if offersNone { Divider() }
+                ForEach(usable, id: \.file) { lora in
+                    Toggle(isOn: Binding(get: { current?.file == lora.file }, set: { if $0 { use(lora, current) } })) {
+                        Text(lora.name)
+                    }
+                    .disabled(elsewhere.contains(lora.file))
+                }
+            }
+            if !others.isEmpty {
+                Section("For Other Models") {
+                    ForEach(others, id: \.file) { lora in
+                        Text("\(lora.name) · \(apps.drawThingsFamily(lora.version) ?? "")")
+                    }
+                }
+            }
+        } label: {
+            Text(current.map { apps.drawThingsLoRA(file: $0.file).name } ?? (chosen.isEmpty ? "None" : "Add LoRA"))
+                .foregroundStyle(current == nil ? .secondary : .primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .help(current == nil && !chosen.isEmpty
+              ? "Another of Draw Things’ LoRAs, on top of the others: each adds what it was trained on, at its own strength. Up to \(LoRAChoice.maxCount) at once."
+              : "A LoRA adds what it was trained on (a person, an object, a style) to the model’s images. These are the LoRAs downloaded in Draw Things: import more there.")
+        .accessibilityLabel(current == nil && !chosen.isEmpty ? "Add LoRA" : "LoRA")
     }
 }
 
@@ -741,8 +1062,11 @@ private struct PromptSection: View {
 
     private static let space = NamedCoordinateSpace.named("promptBlocks")
 
+    @Environment(AppModel.self) private var app
+
     var body: some View {
         let reordering = drag.flatMap { Reordering(of: settings.blocks, heights: heights, drag: $0) }
+        let writing = app.promptWriter.isWriting
         Section {
             // All the blocks in one row, so the dragged one can be drawn over the others.
             VStack(spacing: 0) {
@@ -771,13 +1095,21 @@ private struct PromptSection: View {
                 }
             }
             .coordinateSpace(Self.space)
+            // LM Studio writes into the prompt: nothing else does meanwhile.
+            .disabled(writing)
         } header: {
-            Text(title)
+            HStack {
+                Text(title)
+                Spacer()
+                PromptWriterButton()
+            }
         } footer: {
             VStack(alignment: .leading, spacing: 8) {
+                DescriptionStatus()
                 Button("Add Prompt Block", systemImage: "plus") { addBlock() }
                     .labelStyle(.titleAndIcon)
                     .help("Add a block at the end: the blocks are joined, in order, into one prompt")
+                    .disabled(writing)
                 if settings.blocks.count > 1 {
                     Text("The blocks are joined, in order, into one prompt.")
                         .font(.caption)
@@ -914,6 +1246,8 @@ private struct PromptBlockEditor<Reorder: Gesture>: View {
                 focus: focus,
                 id: block.id
             )
+            // Being written by Describe Image: typed words would be written over.
+            .disabled(app.describing?.block == block.id)
         }
         .contextMenu {
             Button("Move Up") { onMove(-1) }
@@ -973,6 +1307,49 @@ private struct PromptBlockEditor<Reorder: Gesture>: View {
             return video
                 ? "Describe the clip: the action, the camera, the light, the sound."
                 : "Describe the image: subject, style, light, colors. Put any text to render in quotes."
+        }
+    }
+}
+
+/// Describe Image under way, under the prompt: the describer downloading, or the picture being described, which can
+/// be stopped.
+private struct DescriptionStatus: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let download = app.describeAfterDownload == nil ? nil : app.downloads.progress(of: ModelCatalog.describer)
+        if download != nil || app.describing != nil {
+            HStack(spacing: 8) {
+                if let download {
+                    ProgressView(value: download.fraction ?? 0)
+                        .frame(width: 60)
+                    Text("Downloading \(ModelCatalog.describer.name) to describe the picture: \(Format.bytes(download.bytes)) of \(Format.bytes(download.total))")
+                } else {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(state)
+                }
+                Spacer(minLength: 0)
+                Button("Stop") {
+                    if download != nil { app.cancelDescriberDownload() } else { app.cancelDescription() }
+                }
+                .controlSize(.small)
+                .help(download != nil ? "Stop the download: what arrived is kept, to resume later" : "Stop describing the picture: what was written stays")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var state: String {
+        if let current = app.describing, current.byLMStudio {
+            return current.phase == "writing" ? "LM Studio is describing the picture…" : "LM Studio is looking at the picture…"
+        }
+        return switch app.describing?.phase {
+        case nil: app.waitsForTool ? "The picture will be described once turbo, in the Terminal, is done." : app.isBusy ? "The picture will be described once the current generation is done." : "Describing the picture…"
+        case "loading": "Loading the describer…"
+        case "encoding": "Looking at the picture…"
+        default: "Describing the picture…"
         }
     }
 }
@@ -1048,6 +1425,8 @@ private struct NegativePromptSection: View {
     var hasOwnDefault = false
     /// A sound effect's: what to keep out of the sound.
     var sound = false
+    /// Whether the guidance set here steers it (Draw Things uses its own).
+    var guided = true
 
     var body: some View {
         Section {
@@ -1072,7 +1451,7 @@ private struct NegativePromptSection: View {
             Text("Negative Prompt")
         } footer: {
             // Without guidance there is no pass for it to steer (LTX's sound always has some).
-            if settings.guidance <= 1, !hasOwnDefault {
+            if guided, settings.guidance <= 1, !hasOwnDefault {
                 Text("Used with guidance above 1.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1138,9 +1517,13 @@ private struct Reordering {
 // MARK: - Reference image
 
 /// The image a clip starts from, or an image is made from: dropped from Finder or from the history
-/// strip, chosen with the open panel, or picked among the generated images. A clip takes it as its
-/// first frame and the prompt says what happens next, and LTX a second one as its last frame;
-/// FLUX.2 Klein and Qwen-Image Edit change it as the prompt says.
+/// strip, chosen with the open panel, pasted, or picked among the generated images. A clip takes it
+/// as its first frame and the prompt says what happens next, and LTX a second one as its last frame;
+/// FLUX.2 Klein, Ideogram and Qwen-Image Edit change it as the prompt says; Z-Image, Qwen-Image and, when
+/// asked, FLUX.2 Klein start the new image from it (image to image), as far from it as Change says.
+/// The models that read several
+/// pictures (`ModelFamily.maxReferenceImages`) show an empty slot under the last one, up to their
+/// limit; the prompt tells the pictures apart by their order.
 private struct ReferenceImageSection: View {
     @Environment(AppModel.self) private var app
     @Binding var settings: GenerationSettings
@@ -1149,6 +1532,10 @@ private struct ReferenceImageSection: View {
     private var isVideo: Bool { app.selectedModel?.family.media == .video }
     private var isUpscaler: Bool { app.selectedModel?.family.isUpscaler == true }
     private var takesLastFrame: Bool { app.selectedModel?.family.takesLastFrame == true }
+    /// The new image starts from the picture rather than editing it.
+    private var startsFromImage: Bool { app.selectedModel.map { settings.startsFromImage(for: $0.family) } ?? false }
+    /// How many pictures the model reads: one for most, and to start an image from.
+    private var limit: Int { startsFromImage ? 1 : app.selectedModel?.family.maxReferenceImages ?? 1 }
 
     private var caption: String {
         if isVideo, takesLastFrame {
@@ -1156,18 +1543,45 @@ private struct ReferenceImageSection: View {
         }
         if isVideo { return "Optional. It is fitted to the clip’s size, cropped from the middle." }
         if isUpscaler { return "Needed. It keeps its proportions; a picture larger than 2048 pixels is reduced to that first." }
+        if limit > 1, app.selectedModel?.family.requiresReferenceImage == true {
+            return "Needed: the picture to edit, and up to \(limit - 1) more if you like. Each keeps its own proportions, at about the new image’s size, and the prompt can name them by their order: “the first picture”, “the second”. The new image takes the format below."
+        }
+        if app.selectedModel?.family.restoresPicture == true {
+            return "Optional, up to \(limit) pictures. The first is the one the prompt changes: at its own size or scaled down, whatever the edit leaves alone stays exactly as it was. The prompt can name the others by their order: “the second picture”."
+        }
+        if limit > 1 {
+            return "Optional, up to \(limit) pictures. Each keeps its own proportions, at most about a megapixel, and the prompt can name them by their order: “the first picture”, “the second”. The new image takes the format below."
+        }
         if app.selectedModel?.family.requiresReferenceImage == true {
             return "Needed: the picture to edit. It keeps its own proportions, at about the new image’s size; the new image takes the format below."
         }
+        if app.selectedModel?.family == .drawThings {
+            return "Optional. The new image is made from it, fitted to the image’s size and cropped from the middle; Strength says how much of it changes."
+        }
         if app.selectedModel?.family == .senseNova {
             return "Optional. It keeps its own proportions, at about the new image’s size (at least 512 × 512 pixels); the new image takes the format below."
+        }
+        if startsFromImage {
+            return "Optional. It is stretched to the format below, and the prompt says what it becomes: Change sets how far the new image may move away from it."
         }
         return "Optional. It keeps its own proportions, at most about a megapixel; the new image takes the format below."
     }
 
     var body: some View {
         Section {
-            ReferenceSlot(name: $settings.referenceImage, prompt: prompt, panelMessage: panelMessage, failure: $failure)
+            ReferenceSlot(name: first, prompt: prompt, panelMessage: panelMessage, failure: $failure)
+            if limit > 1, settings.referenceImage != nil {
+                // The pictures after the first that the model reads, then an empty slot for one more.
+                let more = Array(settings.moreReferenceImages.prefix(limit - 1))
+                ForEach(Array(more.enumerated()), id: \.element) { index, _ in
+                    ReferenceSlot(name: extra(index), prompt: "The prompt can call this one the \(Self.ordinal(index + 2)) picture.",
+                                  panelMessage: "Choose the \(Self.ordinal(index + 2)) picture", failure: $failure, compact: true)
+                }
+                if more.count < limit - 1 {
+                    ReferenceSlot(name: another, prompt: "Drop a \(Self.ordinal(more.count + 2)) picture here, or pick one.",
+                                  panelMessage: "Choose the \(Self.ordinal(more.count + 2)) picture", failure: $failure, compact: true)
+                }
+            }
             if takesLastFrame {
                 ReferenceSlot(
                     name: $settings.lastFrameImage,
@@ -1175,8 +1589,30 @@ private struct ReferenceImageSection: View {
                     panelMessage: "Choose the image the clip ends on", failure: $failure
                 )
             }
+            if app.selectedModel?.family == .drawThings, settings.referenceImage != nil {
+                StrengthRow(strength: $settings.strength)
+            }
+            if let family = app.selectedModel?.family, family.startsFromImage, settings.referenceImage != nil {
+                // FLUX.2 Klein can do either; editing stays its default.
+                if family.editsReference {
+                    Picker("Use It To", selection: $settings.startsFromReference) {
+                        Text("Edit It").tag(false)
+                        Text("Start from It").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .help("Edit It: the prompt says what to change, and the rest stays as it was. Start from It: the new image grows out of the picture’s layout and colors, as far from it as Change says.")
+                }
+                if startsFromImage {
+                    ImageChangeRow(settings: $settings)
+                    ProportionsHint(settings: $settings, family: family)
+                }
+            }
+            if let family = app.selectedModel?.family, family.restoresPicture {
+                MatchPictureHint(settings: $settings, family: family)
+            }
         } header: {
-            Text(isUpscaler ? "Picture to Upscale" : takesLastFrame ? "First and Last Frames" : "Reference Image")
+            Text(isUpscaler ? "Picture to Upscale" : takesLastFrame ? "First and Last Frames" : startsFromImage ? "Starting Image"
+                 : limit > 1 ? "Reference Images" : "Reference Image")
         } footer: {
             if let failure {
                 Text(failure).font(.caption).foregroundStyle(.red)
@@ -1188,37 +1624,214 @@ private struct ReferenceImageSection: View {
         }
     }
 
+    /// The first picture. Removed, the next one takes its place; on a model that reads one picture
+    /// the others, which it does not show, go with it.
+    private var first: Binding<String?> {
+        Binding {
+            settings.referenceImage
+        } set: { name in
+            // One write: through the binding, each separate one would start from the same old
+            // settings and only the last would stay.
+            var updated = settings
+            if name == nil, limit > 1, !updated.moreReferenceImages.isEmpty {
+                updated.referenceImage = updated.moreReferenceImages.removeFirst()
+            } else {
+                updated.referenceImage = name
+                if name == nil { updated.moreReferenceImages = [] }
+            }
+            settings = updated
+        }
+    }
+
+    /// The `index`-th picture after the first. Removed, the ones after it move up.
+    private func extra(_ index: Int) -> Binding<String?> {
+        Binding {
+            settings.moreReferenceImages.indices.contains(index) ? settings.moreReferenceImages[index] : nil
+        } set: { name in
+            guard settings.moreReferenceImages.indices.contains(index) else { return }
+            if let name { settings.moreReferenceImages[index] = name } else { settings.moreReferenceImages.remove(at: index) }
+        }
+    }
+
+    /// The empty slot after the last picture: what is given there comes after the others.
+    private var another: Binding<String?> {
+        Binding {
+            nil
+        } set: { name in
+            if let name { settings.moreReferenceImages.append(name) }
+        }
+    }
+
+    /// How the prompt can name the `number`-th picture: "first", "second"… (FLUX 3 reads ten).
+    private static func ordinal(_ number: Int) -> String {
+        let names = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"]
+        return names.indices.contains(number - 1) ? names[number - 1] : "\(number)th"
+    }
+
     private var prompt: String {
-        switch (settings.referenceImage == nil, isVideo, isUpscaler) {
+        if limit > 1, settings.referenceImage != nil, !settings.moreReferenceImages.isEmpty {
+            return "The prompt can call this one the first picture."
+        }
+        return switch (settings.referenceImage == nil, isVideo, isUpscaler) {
         case (true, true, _): "Drop an image here, or pick one: the clip starts from it."
         case (true, _, true): "Drop an image here, or pick one: it comes out larger, with sharper detail."
+        case (true, _, _) where startsFromImage: "Drop an image here, or pick one: the new image starts from it."
         case (true, _, _): "Drop an image here, or pick one: the prompt says what to change in it."
         case (false, true, _): "The clip starts from this image."
         case (false, _, true): "This picture is upscaled."
+        case (false, _, _) where startsFromImage: "The new image starts from this one, as the prompt says."
         case (false, _, _): "The new image is made from this one, as the prompt says."
         }
     }
 
     private var panelMessage: String {
-        isUpscaler ? "Choose the picture to upscale" : isVideo ? "Choose the image the clip starts from" : "Choose the reference image"
+        isUpscaler ? "Choose the picture to upscale" : isVideo ? "Choose the image the clip starts from"
+            : startsFromImage ? "Choose the image to start from" : "Choose the reference image"
+    }
+}
+
+/// Image to image: how far the new image may move away from its starting picture, as A1111 and
+/// InvokeAI's denoising strength. Few-step models change in steps of a step: Z-Image's 9 steps make
+/// 80% and 85% the same image.
+private struct ImageChangeRow: View {
+    @Binding var settings: GenerationSettings
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 6) {
+                SliderIcon("photo", help: "Lower: stays close to the picture, changing its details", label: "Closer")
+                Slider(value: $settings.imageChange, in: GenerationSettings.imageChangeRange, step: 0.05)
+                SliderIcon("wand.and.stars", help: "Higher: follows the prompt, keeping only the picture’s layout and colors", label: "Freer")
+                Text(verbatim: "\(Int((settings.imageChange * 100).rounded()))%")
+                    .monospacedDigit()
+                    .frame(width: 36, alignment: .trailing)
+            }
+        } label: {
+            Text("Change")
+                .help("How much the new image may change from the picture: at 75% it keeps the layout and colors, at 30% it only touches the details. The steps it keeps are skipped, so a lower Change is also faster.")
+        }
+    }
+}
+
+/// The picture is stretched to the image's format, as A1111's "Just resize" and mflux do: when
+/// their proportions differ, a line says so, with a button that gives the image the picture's.
+private struct ProportionsHint: View {
+    @Binding var settings: GenerationSettings
+    let family: ModelFamily
+
+    var body: some View {
+        if let name = settings.referenceImage, let picture = ReferencePicture.size(name) {
+            let size = settings.size(for: family)
+            let pictureRatio = Double(picture.width) / Double(picture.height)
+            let imageRatio = Double(size.width) / Double(size.height)
+            // A few percent is what snapping the sides to multiples of 16 leaves.
+            if abs(pictureRatio / imageRatio - 1) > 0.03 {
+                HStack(spacing: 8) {
+                    Text(verbatim: "The picture is \(picture.width) × \(picture.height): it will be stretched to \(size.width) × \(size.height).")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Use Its Proportions") { useProportions(of: picture, from: size) }
+                        .controlSize(.small)
+                        .help("Change the format to the picture’s proportions, with about as many pixels as now")
+                }
+            }
+        }
+    }
+
+    /// The picture's proportions at about the area of the current format: a preset if one gives
+    /// that size, else a custom size.
+    private func useProportions(of picture: PixelSize, from size: PixelSize) {
+        let ratio = Double(picture.width) / Double(picture.height)
+        let area = Double(size.width * size.height)
+        // A long strip takes the longest side there is, rather than losing its proportions.
+        let height = min((area / ratio).squareRoot(), 4096, 4096 / ratio)
+        let multiple = family.sizeMultiple
+        settings.apply(
+            size: PixelSize(width: PixelSize.snapped(height * ratio, multiple: multiple), height: PixelSize.snapped(height, multiple: multiple)),
+            multiple: multiple
+        )
+    }
+}
+
+/// Ideogram puts back the pixels an edit did not change only when the image lines up with the picture: at
+/// another format a line says so, with a button that gives the image the picture's size, or its
+/// proportions when the picture is much larger than the resolution chosen.
+private struct MatchPictureHint: View {
+    @Binding var settings: GenerationSettings
+    let family: ModelFamily
+
+    var body: some View {
+        if let name = settings.referenceImage, let picture = ReferencePicture.size(name) {
+            let size = settings.size(for: family)
+            let matching = EditSize.matching(picture, base: settings.resolution, multiple: family.sizeMultiple)
+            // A picture too small or too long for the sizes the app makes has none that lines up with it.
+            if !EditSize.linesUp(size, with: picture), EditSize.linesUp(matching, with: picture) {
+                HStack(spacing: 8) {
+                    Text(verbatim: "The picture is \(picture.width) × \(picture.height). At \(size.width) × \(size.height) all of it is drawn anew, even what the edit leaves alone.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Match Picture") { settings.apply(size: matching, multiple: family.sizeMultiple) }
+                        .controlSize(.small)
+                        .help("Change the format to \(matching.width) × \(matching.height), so the parts the edit leaves alone stay exactly as they are")
+                }
+            }
+        }
+    }
+}
+
+/// Draw Things' Strength: how much of the reference image the new one changes.
+private struct StrengthRow: View {
+    @Binding var strength: Double
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 6) {
+                SliderIcon("photo", help: "Lower: closer to the reference image", label: "Closer")
+                Slider(value: $strength, in: DrawThings.strengthRange, step: 0.05)
+                SliderIcon("sparkles", help: "Higher: more of it made anew", label: "Freer")
+                Text(strength.formatted(.number.precision(.fractionLength(2))))
+                    .monospacedDigit()
+                    .frame(width: 34, alignment: .trailing)
+            }
+        } label: {
+            Text("Strength")
+                .help("How much of the reference image the new one changes: 1 makes it all anew, lower keeps more of it. \(DrawThings.defaultStrength.formatted()) to start.")
+        }
     }
 }
 
 /// One reference image of the section: its thumbnail or an empty well to drop on, and the buttons
-/// to choose, pick from the history or remove it. `name` is a file in the references folder.
+/// to choose, pick from the history, paste, describe (Describe Image) or remove it. `name` is a file in the references folder.
+/// ⌘V pastes here while the slot has the focus (a click on it gives it) or the pointer is over it,
+/// unless a text is being edited: the prompt keeps its own paste. The slots after the first are
+/// `compact`, with a smaller thumbnail.
 private struct ReferenceSlot: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.undoManager) private var undoManager
     @Binding var name: String?
     let prompt: String
     let panelMessage: String
     @Binding var failure: String?
+    var compact = false
     @State private var isTargeted = false
     @State private var showsHistory = false
+    /// Whether the pasteboard holds a picture, looked at again when the app comes to the front and
+    /// when the pointer comes over the slot: the pasteboard tells no one when it changes.
+    @State private var canPaste = false
+    @State private var pasteMonitor: Any?
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
+            // A click on the picture or the well gives the slot the focus, for ⌘V.
             preview
-            VStack(alignment: .leading, spacing: 8) {
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+                .onTapGesture { isFocused = true }
+            VStack(alignment: .leading, spacing: compact ? 6 : 8) {
                 Text(prompt)
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -1235,10 +1848,29 @@ private struct ReferenceSlot: View {
                                 use(app.url(for: item))
                             }
                         }
+                    // Describe Image: a prompt that describes the picture takes the prompt's place. An
+                    // icon, so the row's four buttons fit the column without cutting "From History…".
+                    if let name, app.selectedModel?.family.takesPrompt == true {
+                        Button {
+                            app.describe(HistoryStore.referenceURL(name), undoManager: undoManager)
+                        } label: {
+                            Label("Describe", systemImage: "text.below.photo")
+                                .labelStyle(.iconOnly)
+                        }
+                        .disabled(app.promptWriter.isWriting)
+                        .help("Describe: write a prompt that describes this picture, in place of the prompt (⌘Z brings it back)")
+                    }
+                    // Paste in an empty slot, Remove in a full one, which ⌘V still replaces: the
+                    // row stays as narrow as the column.
                     if name != nil {
                         Button("Remove", role: .destructive) {
+                            failure = nil
                             withAnimation(.snappy) { name = nil }
                         }
+                    } else {
+                        Button("Paste") { paste() }
+                            .help("Paste an image you copied, or an image file copied in Finder (⌘V)")
+                            .disabled(!canPaste)
                     }
                 }
                 .controlSize(.small)
@@ -1248,8 +1880,25 @@ private struct ReferenceSlot: View {
         .padding(.vertical, 2)
         .contentShape(Rectangle())
         .onDrop(of: [.fileURL, .image, .movie], isTargeted: $isTargeted) { providers in accept(providers) }
+        .focusable()
+        .focused($isFocused)
+        .focusEffectDisabled()
+        .onPasteCommand(of: [.fileURL, .image]) { _ in paste() }
+        .onHover { inside in
+            if inside {
+                canPaste = NSPasteboard.general.hasPicture
+                startPasteMonitor()
+            } else {
+                stopPasteMonitor()
+            }
+        }
+        .onAppear { canPaste = NSPasteboard.general.hasPicture }
+        .onDisappear { stopPasteMonitor() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            canPaste = NSPasteboard.general.hasPicture
+        }
         .overlay {
-            if isTargeted {
+            if isTargeted || isFocused {
                 RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(Color.active, lineWidth: 2)
                     .padding(-6)
@@ -1260,23 +1909,56 @@ private struct ReferenceSlot: View {
     @ViewBuilder
     private var preview: some View {
         let shape = RoundedRectangle(cornerRadius: 6)
+        let size = compact ? CGSize(width: 64, height: 48) : CGSize(width: 96, height: 72)
         if let name {
             FileImage(url: HistoryStore.referenceURL(name), maxPixelSize: 320)
                 .aspectRatio(contentMode: .fill)
-                .frame(width: 96, height: 72)
+                .frame(width: size.width, height: size.height)
                 .clipShape(shape)
                 .overlay { shape.strokeBorder(Color.primary.opacity(0.12)) }
-                .help("Drop another image to replace it")
+                .help("Drop or paste another image to replace it")
         } else {
             shape
                 .strokeBorder(.tertiary, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                .frame(width: 96, height: 72)
+                .frame(width: size.width, height: size.height)
                 .overlay {
                     Image(systemName: "photo.badge.plus")
-                        .font(.title2)
+                        .font(compact ? .title3 : .title2)
                         .foregroundStyle(.tertiary)
                 }
         }
+    }
+
+    /// The picture on the pasteboard, as a drop brings it: a file copied in Finder (an image, or a
+    /// clip for its first frame), else an image copied in an app.
+    private func paste() {
+        let pasteboard = NSPasteboard.general
+        if let url = pasteboard.pictureFile {
+            use(url)
+        } else if let type = pasteboard.pictureType, let data = pasteboard.data(forType: type) {
+            Task { await importing { try HistoryStore.importReference(data: data) } }
+        } else {
+            failure = "There is no image to paste: copy one first, or an image file in Finder."
+        }
+    }
+
+    /// ⌘V while the pointer is over the slot and the pasteboard holds a picture, which a focused
+    /// text field or editor keeps for itself.
+    private func startPasteMonitor() {
+        guard pasteMonitor == nil else { return }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers == "v", !event.isARepeat,
+                  !(event.window?.firstResponder is NSText), NSPasteboard.general.hasPicture
+            else { return event }
+            paste()
+            return nil
+        }
+    }
+
+    private func stopPasteMonitor() {
+        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+        pasteMonitor = nil
     }
 
     private func choose() {
@@ -1335,6 +2017,35 @@ private struct ReferenceSlot: View {
         }
         return false
     }
+}
+
+private extension NSPasteboard {
+    /// A file copied in Finder that can be a reference: an image, or a clip for its first frame,
+    /// judged by its name's extension without opening it. One deleted since does not count.
+    var pictureFile: URL? {
+        fileURLs.first { url in
+            UTType(filenameExtension: url.pathExtension).map { $0.conforms(to: .image) || $0.conforms(to: .movie) } == true
+                && FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
+    private var fileURLs: [URL] {
+        readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    /// The type of an image copied in an app (a screenshot, a picture in a browser). Finder puts a
+    /// copied file's icon here too, as an image: with a file, only the file counts, unless it is an
+    /// image of the history deleted since it was copied, whose PNG is still here.
+    var pictureType: PasteboardType? {
+        let files = fileURLs
+        guard files.isEmpty else {
+            let isGone = files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) }
+            return isGone ? types?.first { $0 == .png } : nil
+        }
+        return types?.first { UTType($0.rawValue)?.conforms(to: .image) == true }
+    }
+
+    var hasPicture: Bool { pictureFile != nil || pictureType != nil }
 }
 
 /// The generated images and clips (by their first frame), newest first, to pick a reference from.
@@ -1415,6 +2126,7 @@ private struct ClipSection: View {
                 .pickerStyle(.segmented)
                 Text(settings.videoQuality
                      ? "The full model, with guidance and a negative prompt: 30 steps of four passes each. Often truer to the prompt, with fewer flaws, but about ten times slower."
+                     : settings.isExperimentalVideo ? "The distilled model: 8 steps."
                      : "The distilled model: 8 steps, a few minutes for 5 seconds.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1449,7 +2161,8 @@ private struct ClipSection: View {
             }
             .pickerStyle(.segmented)
             // Beyond about five seconds at 24 fps and the default resolution (768 × 512 or 832 × 512).
-            if settings.videoSize.megapixels * Double(settings.videoFrames) > 55 {
+            // The large sizes have their own warning, under Resolution.
+            if settings.videoSize.megapixels * Double(settings.videoFrames) > 55, !settings.isExperimentalVideo {
                 Label("Longer and larger clips take much more time and memory.", systemImage: "tortoise")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -1494,13 +2207,25 @@ private struct QualityFilesRow: View {
 
 // MARK: - Format
 
-/// The aspect ratio, then the resolution it is drawn at (a clip's, smaller); a custom size, set
-/// under Advanced, takes the place of both.
+/// The aspect ratio, then the resolution it is drawn at: an image's, with a custom size under
+/// Advanced in place of both; a clip's, with the large ones, experimental, and the custom size in
+/// the same menu.
 private struct FormatSection: View {
     @Binding var settings: GenerationSettings
     let family: ModelFamily
 
     private var video: Bool { family.media == .video }
+
+    private var videoResolution: Binding<Int?> {
+        Binding {
+            settings.usesCustomSize ? nil : settings.videoResolution
+        } set: { resolution in
+            var updated = settings
+            if let resolution { updated.videoResolution = resolution }
+            updated.usesCustomSize = resolution == nil
+            settings = updated
+        }
+    }
 
     var body: some View {
         Section("Format") {
@@ -1529,16 +2254,40 @@ private struct FormatSection: View {
                     .help("\(aspect.rawValue) · \(aspect.usage)")
                 }
             }
-            Picker("Resolution", selection: video ? $settings.videoResolution : $settings.resolution) {
-                ForEach(video ? GenerationSettings.videoResolutions : GenerationSettings.resolutions, id: \.self) { resolution in
-                    Text(verbatim: "\(resolution)").tag(resolution)
+            if video {
+                Picker("Resolution", selection: videoResolution) {
+                    ForEach(GenerationSettings.videoResolutions, id: \.self) { resolution in
+                        Text(verbatim: "\(resolution)").tag(Optional(resolution))
+                    }
+                    Section("Experimental") {
+                        ForEach(GenerationSettings.hdVideoResolutions, id: \.self) { resolution in
+                            Text(verbatim: resolution == 2160 ? "4K" : "\(resolution)p").tag(Optional(resolution))
+                        }
+                    }
+                    Divider()
+                    Text("Custom size").tag(nil as Int?)
                 }
+                .pickerStyle(.menu)
+                SizeRows(settings: $settings, family: family)
+                if settings.isExperimentalVideo {
+                    Label("Experimental: far larger than the sizes LTX was made for. Each clip takes very long, and a long one may not finish. Start from 1 second.",
+                          systemImage: "flask")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Picker("Resolution", selection: $settings.resolution) {
+                    ForEach(GenerationSettings.resolutions, id: \.self) { resolution in
+                        Text(verbatim: "\(resolution)").tag(resolution)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(settings.usesCustomSize)
+                .help(settings.usesCustomSize
+                    ? "Custom size is on, under Advanced."
+                    : "The side of a square image of the same area, in pixels.")
             }
-            .pickerStyle(.segmented)
-            .disabled(settings.usesCustomSize)
-            .help(settings.usesCustomSize
-                ? "Custom size is on, under Advanced."
-                : "The side of a square image of the same area, in pixels.")
         }
     }
 }
@@ -1804,8 +2553,7 @@ private struct AdvancedSection: View {
                 // An upscale has one step, and its size is its picture's, times the scale.
                 if !family.isUpscaler {
                     StepsRow(settings: $settings, model: model)
-                    // A 3D object and a song have no size.
-                    if family.media != .model3D, family.media != .audio { SizeRows(settings: $settings, family: family) }
+                    if family.media == .image { SizeRows(settings: $settings, family: family) }
                 }
                 OutputRows(settings: $settings, family: family)
                 MemoryRows(settings: $settings, family: family)
@@ -1817,7 +2565,9 @@ private struct AdvancedSection: View {
     private var summary: String {
         let size = settings.size(for: family)
         var parts = family.media == .model3D || family.media == .audio ? [] : ["\(size.width) × \(size.height) px"]
-        if !family.isUpscaler {
+        if family == .drawThings {
+            parts.insert(settings.steps > 0 ? "\(settings.steps) steps" : "default steps", at: 0)
+        } else if !family.isUpscaler {
             let range = model.stepRange(quality: settings.fullPipeline(for: model))
             parts.insert("\(min(max(settings.steps, range.lowerBound), range.upperBound)) steps", at: 0)
         }
@@ -1833,9 +2583,36 @@ private struct StepsRow: View {
     let model: ModelDescriptor
 
     var body: some View {
+        if model.family == .drawThings {
+            drawThingsSteps
+        } else {
+            engineSteps
+        }
+    }
+
+    /// Draw Things: its own steps unless a number is chosen.
+    private var drawThingsSteps: some View {
+        let apps = LocalAppCatalog.shared
+        let loras = settings.drawThingsLoRAs(key: apps.drawThingsLoRAKey(of: model.id))
+        let own = apps.drawThingsOwnSampling(of: model.id, loras: loras)?.steps
+        let plain = apps.drawThingsOwnSampling(of: model.id)?.steps
+        return Picker(selection: $settings.steps) {
+            Text(DrawThings.stepsAsSet(own: own, forLoRA: own != plain)).tag(0)
+            Divider()
+            ForEach(DrawThings.stepChoices, id: \.self) { Text(verbatim: "\($0)").tag($0) }
+            if settings.steps > 0, !DrawThings.stepChoices.contains(settings.steps) {
+                Text(verbatim: "\(settings.steps)").tag(settings.steps)
+            }
+        } label: {
+            Text("Steps")
+                .help("Default: as set in Draw Things over HTTP, the model’s usual number over gRPC.")
+        }
+    }
+
+    private var engineSteps: some View {
         let quality = settings.fullPipeline(for: model)
         let range = model.stepRange(quality: quality)
-        LabeledContent {
+        return LabeledContent {
             HStack(spacing: 6) {
                 // Steps trade speed for refinement: hare for fewer, tortoise for more.
                 SliderIcon("hare", help: "Fewer steps: faster", label: "Faster")
@@ -1859,8 +2636,8 @@ private struct StepsRow: View {
     }
 }
 
-/// A width and height of the image's own in place of the format's aspect ratio and resolution,
-/// sides rounded to the family's multiple (a clip's to 64), and the size that makes.
+/// The size the settings make, with a width and height of its own in place of the format's aspect
+/// ratio and resolution: an image's sides are rounded to the family's multiple, a clip's to 2.
 private struct SizeRows: View {
     @Binding var settings: GenerationSettings
     let family: ModelFamily
@@ -1868,7 +2645,7 @@ private struct SizeRows: View {
     private var video: Bool { family.media == .video }
 
     var body: some View {
-        Toggle("Custom size", isOn: $settings.usesCustomSize)
+        if !video { Toggle("Custom size", isOn: $settings.usesCustomSize) }
 
         if settings.usesCustomSize {
             HStack {
@@ -1877,7 +2654,6 @@ private struct SizeRows: View {
                 TextField("Height", value: $settings.customHeight, format: .number.grouping(.never))
             }
             .multilineTextAlignment(.center)
-            .labelsHidden()
         }
 
         let size = settings.size(for: family)
@@ -1959,6 +2735,8 @@ private struct MemoryRows: View {
             "Frees the text encoder (about 5 GB) once the prompt is read. A prompt that was not in the queue yet loads it again."
         case .mossImage:
             "Frees the text encoder (about 8 GB) once the prompt is read: about 9 GB instead of 17 GB at 1024 px. A prompt that was not in the queue yet loads it again, in place of the transformer."
+        case .ideogram46:
+            "Frees the text encoder (about 9 GB) once the prompt is read. A prompt that was not in the queue yet loads it again, in place of the transformer."
         case .senseNova:
             "Frees the half of the model that reads the prompt (about 6 GB) once it is read: about 6 GB instead of 11 GB. A prompt that was not in the queue yet loads it again, in place of the other half."
         case .ltx2:
@@ -1971,6 +2749,8 @@ private struct MemoryRows: View {
             "Frees the cutout's network and DINOv3 (about 2.5 GB) once the picture is read: about 7 GB instead of 9 GB. The next object loads them again, a second or two."
         case .mossSoundEffect:
             "Frees the text encoder (about 3 GB) once the description is read: at most about 9 GB instead of 12 GB, for 30 seconds of sound. The next sound loads it again, in a second or two."
+        case .drawThings:
+            ""
         case .minimaxMusic3:
             "Frees the language models (about 11 GB, 8 GB in the 4-bit version) once the song is composed, before its sound is made: about 15 GB instead of 19 GB (10 instead of 13 in 4 bits). The next song loads them again."
         }
@@ -1978,8 +2758,8 @@ private struct MemoryRows: View {
     }
 
     var body: some View {
-        // SeedVR2 already works in tiles: the switch would change nothing.
-        if !family.isUpscaler {
+        // SeedVR2 already works in tiles, and Draw Things keeps its own memory: the switch would change nothing.
+        if !family.isUpscaler, family.runsInEngine {
             Toggle(isOn: $settings.lowMemory) {
                 Text("Save memory")
                 Text(saveMemoryDescription)
@@ -2011,6 +2791,58 @@ private struct MemoryRows: View {
 
 // MARK: - Generate
 
+/// Above the progress of a generation an agent asked for: who, what and with which model, since the
+/// controls around it are the user's own and say nothing of it. A click shows it with its settings
+/// in the controls, as one on its tile in the strip does.
+private struct AgentJobRow: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.undoManager) private var undoManager
+    let job: GenerationJob
+    let agent: String
+
+    /// The agent's jobs waiting behind this one.
+    private var queued: Int { app.pendingJobs.count { $0 !== job && $0.agent != nil } }
+
+    private var what: String {
+        let family = job.model.family
+        if family.isUpscaler { return "is upscaling a picture" }
+        switch family.media {
+        case .image: return "is generating an image"
+        case .video: return "is generating a video"
+        case .model3D: return "is generating a 3D object"
+        case .audio: return family.isSong ? "is generating a song" : "is generating a sound"
+        }
+    }
+
+    var body: some View {
+        Button { app.select(job, undoManager: undoManager) } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(agent) \(what)")
+                        .fontWeight(.medium)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text([job.model.shortName, queued > 0 ? "\(queued) more waiting" : "", job.request.prompt]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .font(.caption)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.active.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Asked by \(agent) through MCP. Click to see its prompt, model and settings here.")
+    }
+}
+
 /// The model and the main action, under the settings, on a darker tray. The action adapts to what
 /// is missing: engine, model, then generation, with how long that should take.
 private struct GenerateBar: View {
@@ -2023,6 +2855,7 @@ private struct GenerateBar: View {
                 .padding(.bottom, 4)
 
             if let job = app.activeJob {
+                if let agent = job.agent { AgentJobRow(job: job, agent: agent) }
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -2100,7 +2933,13 @@ private struct GenerateBar: View {
             let percent = model.flatMap { app.downloads.qualityProgress($0)?.fraction }.map { " · \(Int($0 * 100))%" } ?? ""
             wideButton("Downloading\(percent)", systemImage: "arrow.down.circle") {}
                 .disabled(true)
-        case .noModel, .missingReference, .emptyPrompt, .emptyLyrics, .upscaleTooLarge, .notEnoughMemory, .loraMissing, .loraMismatch:
+        case .durationFileMissing:
+            // The model's own download: what is there already stays, only the missing file is fetched.
+            wideButton("\(app.settings.trimmedPrompt.isEmpty ? "Download" : "Download and Generate") · \(Format.bytes(ModelFamily.durationFileBytes))",
+                       systemImage: "arrow.down.circle") { app.downloadAndGenerate() }
+                .disabled(model?.repo == nil)
+        case .noModel, .missingReference, .emptyPrompt, .emptyLyrics, .upscaleTooLarge, .notEnoughMemory, .loraMissing, .loraMismatch,
+             .drawThingsLoRA, .appNotRunning, .writingPrompt, .describingPicture:
             wideButton(generateTitle, systemImage: generateSymbol, note: note) {}
                 .disabled(true)
         case nil:
@@ -2125,16 +2964,21 @@ private struct GenerateBar: View {
 
     /// With the settings as they are now, for all the images or clips the button would queue.
     private var estimate: TimeEstimate.Result? {
-        guard let model = app.selectedModel else { return nil }
+        // Draw Things' times are its own.
+        guard let model = app.selectedModel, model.family.runsInEngine else { return nil }
         let settings = app.settings
+        // An image that starts from the picture skips its first steps, and reads it only once.
+        let strength = model.family.takesReferenceImage ? settings.imageStrength(for: model.family) : nil
         return TimeEstimate.estimate(
             model: model,
             size: settings.size(for: model.family),
-            steps: min(max(settings.steps, model.stepRange(quality: settings.fullPipeline(for: model)).lowerBound),
-                       model.stepRange(quality: settings.fullPipeline(for: model)).upperBound),
+            steps: GenerationRequest.denoisingSteps(
+                min(max(settings.steps, model.stepRange(quality: settings.fullPipeline(for: model)).lowerBound),
+                    model.stepRange(quality: settings.fullPipeline(for: model)).upperBound),
+                imageStrength: strength),
             guidance: settings.guidance,
             frames: model.family.media == .video ? settings.videoFrames : nil,
-            reference: model.family.takesReferenceImage ? settings.referenceImage : nil,
+            references: strength == nil ? settings.referenceImages(for: model.family) : [],
             lastFrame: model.family.takesLastFrame && settings.lastFrameImage != nil,
             lowMemory: settings.lowMemory,
             halfPrecision: model.family.supportsHalfPrecision && settings.halfPrecision,

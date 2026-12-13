@@ -1,14 +1,36 @@
 import SwiftUI
 
 struct SettingsView: View {
+    @AppStorage(SettingsTab.key) private var tab = SettingsTab.general
+
     var body: some View {
-        TabView {
-            Tab("Engine", systemImage: "cpu") { EngineSettings() }
-            Tab("Models", systemImage: "square.stack.3d.up") { ModelsSettings() }
-            Tab("History", systemImage: "clock.arrow.circlepath") { HistorySettings() }
-            Tab("About", systemImage: "info.circle") { AboutSettings() }
+        TabView(selection: $tab) {
+            Tab("General", systemImage: "gearshape", value: SettingsTab.general) { GeneralSettings() }
+            Tab("Engine", systemImage: "cpu", value: SettingsTab.engine) { EngineSettings() }
+            Tab("Models", systemImage: "square.stack.3d.up", value: SettingsTab.models) { ModelsSettings() }
+            Tab("Apps", systemImage: "app.connected.to.app.below.fill", value: SettingsTab.apps) { AppsSettings() }
+            #if !SEALED
+            Tab("Agents", systemImage: "point.3.connected.trianglepath.dotted", value: SettingsTab.agents) { AgentsSettings() }
+            #endif
+            Tab("History", systemImage: "clock.arrow.circlepath", value: SettingsTab.history) { HistorySettings() }
+            Tab("About", systemImage: "info.circle", value: SettingsTab.about) { AboutSettings() }
         }
         .frame(width: 560, height: 440)
+    }
+}
+
+private struct GeneralSettings: View {
+    @AppStorage(AppAppearance.key) private var appearance = AppAppearance.dark
+
+    var body: some View {
+        Form {
+            Picker("Appearance", selection: $appearance) {
+                ForEach(AppAppearance.allCases) { Text($0.name).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        }
+        .formStyle(.grouped)
+        .onChange(of: appearance) { appearance.apply() }
     }
 }
 
@@ -105,6 +127,7 @@ private struct ModelsSettings: View {
                         Text(subtitle(for: model))
                     }
                 }
+                DescriberRow()
             }
             ModelsFolderSection()
             HuggingFaceTokenSection()
@@ -123,6 +146,56 @@ private struct ModelsSettings: View {
         }
         let size = model.sizeBytes.map { " · \(Format.bytes($0))" } ?? ""
         return "\(state)\(size) · \(model.id)"
+    }
+}
+
+/// Describe Image's describer, among the models: downloaded on first use, and moved to the Trash as they are.
+private struct DescriberRow: View {
+    @Environment(AppModel.self) private var app
+    @State private var confirmsTrash = false
+
+    private var describer: ModelFamily.Companion { ModelCatalog.describer }
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                if let progress = app.downloads.progress(of: describer) {
+                    ProgressView(value: progress.fraction ?? 0)
+                        .frame(width: 80)
+                    Button("Cancel") { app.cancelDescriberDownload() }
+                } else if let location = app.describerLocation {
+                    Button("Show") { NSWorkspace.shared.activateFileViewerSelecting([location]) }
+                } else {
+                    Button("Download") { app.downloadDescriber(then: nil) }
+                }
+                if app.describerBytesOnDisk > 0 {
+                    Button {
+                        confirmsTrash = true
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(app.downloads.progress(of: describer) != nil || app.describing != nil)
+                    .help("Move the downloaded files to the Trash")
+                }
+            }
+        } label: {
+            Text("\(describer.name), for Describe Image")
+            Text("\(state) · \(Format.bytes(ModelCatalog.describerBytes)) · \(describer.repo)")
+        }
+        .confirmationDialog("Move \(describer.name) to the Trash?", isPresented: $confirmsTrash) {
+            Button("Move to Trash", role: .destructive) { app.trashDescriber() }
+        } message: {
+            Text("Its \(Format.bytes(app.describerBytesOnDisk)) go to the Trash: empty it to free the space. Describe Image downloads it again the next time it is used. Other apps that use the Hugging Face cache, such as mlx-vlm, lose it too.")
+        }
+    }
+
+    private var state: String {
+        if app.describerLocation != nil { return "Downloaded" }
+        if app.describerBytesOnDisk > 0, app.downloads.progress(of: describer) == nil {
+            return "Partly downloaded (\(Format.bytes(app.describerBytesOnDisk)))"
+        }
+        return "Not downloaded"
     }
 }
 
@@ -268,15 +341,14 @@ private struct HistorySettings: View {
             }
             Section {
                 Button("Clear History…", role: .destructive) { confirmsClear = true }
-                    .disabled(app.history.items.isEmpty)
+                    .disabled(app.clearableHistory.isEmpty)
+            } footer: {
+                Text("Clearing the history keeps your favorites.")
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .confirmationDialog("Clear the history?", isPresented: $confirmsClear) {
-            Button("Move \(app.history.items.count) Items to the Trash", role: .destructive) { app.clearHistory() }
-        } message: {
-            Text("The images and clips go to the Trash, so you can still recover them from Finder.")
-        }
+        .clearHistoryDialog(isPresented: $confirmsClear)
     }
 }
 
@@ -288,10 +360,10 @@ private struct AboutSettings: View {
         Form {
             Section {
                 LabeledContent("Turbo MLX", value: Self.version)
-                Text("Generates images, and videos with sound, on your Mac’s GPU with MLX. Models download from Hugging Face and stay on your computer: prompts, images and videos never leave your Mac.")
+                Text("Generates images, and videos with sound, on your Mac’s GPU with MLX. Models download from Hugging Face and stay on your computer: prompts, images and videos never leave your Mac, unless Settings › Apps sends them to LM Studio or Draw Things on another computer.")
                     .foregroundStyle(.secondary)
                 LabeledContent("Source code") {
-                    Link("MIT License · GitHub", destination: URL(string: "https://github.com/rinste/turbo-mlx")!)
+                    Link("MIT + Commons Clause · GitHub", destination: URL(string: "https://github.com/rinste/turbo-mlx")!)
                 }
             }
             #if !SEALED
@@ -313,6 +385,9 @@ private struct AboutSettings: View {
                     LabeledContent("\(companion.name), LTX-2.3’s text encoder") {
                         license(companion.license, URL(string: "https://ai.google.dev/gemma/terms"))
                     }
+                }
+                LabeledContent("\(ModelCatalog.describer.name), which describes pictures") {
+                    license(ModelCatalog.describer.license, URL(string: "https://huggingface.co/\(ModelCatalog.describer.repo)"))
                 }
             } header: {
                 Text("Models")

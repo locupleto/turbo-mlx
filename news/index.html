@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<!--
+  What Turbo MLX 1.12 shows in its What's New window: by itself once after the update, and whenever
+  Turbo MLX > What's New is chosen. Later versions do not read it: their news are in the app
+  (TurboMLX/Models/News.swift). It stays here for the copies of 1.12 still around.
+
+  Those copies read this file from the main branch on GitHub: a change pushed here is what their
+  window shows within about five minutes. Open the file in Safari to see how it looks.
+
+  - To post a message, edit what is between BEGIN and END. Plain HTML: <h1>, <h2>, <p>, <ul>, <a>.
+  - Keep "Turbo MLX" and the version in the <h1>: copies older than that version offer to update
+    when the window opens. A title with no version is only a message.
+  - A box that stands out:   <div class="note"><p>…</p></div>
+  - A picture, put next to this file:   <img src="picture.webp" alt="What it shows">
+  - Links open in the browser. Scripts do not run.
+  - To show nothing, empty the file: the window stays shut.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>What’s New in Turbo MLX</title>
+<style>
+  :root { color-scheme: light dark; --text: #1d1d1f; --soft: #6e6e73; --line: #e3e3e6; --box: #f5f5f7; --link: #0066cc; }
+  @media (prefers-color-scheme: dark) {
+    :root { --text: #f0f0f2; --soft: #a1a1a6; --line: #3a3a3c; --box: #2a2a2c; --link: #4da3ff; }
+  }
+  html { background: Canvas; }
+  body { margin: 0 auto; padding: 32px 36px 36px; max-width: 620px; font: 14px/1.5 -apple-system, sans-serif; color: var(--text); cursor: default; }
+  h1 { margin: 0 0 6px; font-size: 26px; line-height: 1.2; letter-spacing: -0.01em; }
+  h2 { margin: 0 0 4px; font-size: 15px; line-height: 1.35; }
+  p { margin: 0 0 10px; }
+  ul { margin: 0 0 10px; padding-left: 20px; }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  img { display: block; max-width: 100%; margin: 12px 0; border-radius: 8px; }
+  section { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+  section p:last-child { margin-bottom: 0; }
+  .lead { color: var(--soft); font-size: 15px; }
+  .note { margin: 20px 0; padding: 14px 16px; border-radius: 10px; background: var(--box); }
+  .note p:last-child { margin-bottom: 0; }
+  footer { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--soft); font-size: 13px; }
+</style>
+</head>
+<body>
+<!-- BEGIN -->
+
+<h1>What’s new in Turbo MLX 1.12</h1>
+<p class="lead">AI assistants can use the app, a new model writes exact lettering, and an image can start from a picture.</p>
+
+<section>
+  <h2>Let an AI assistant use the app (MCP)</h2>
+  <p>Turn on Claude, Codex, Cursor, Windsurf or Gemini CLI in <b>Settings › Agents</b>, then ask it for images, clips, songs, sounds or 3D objects. What it makes lands in your history.</p>
+  <p>Each result now has a number under its thumbnail, so you can say “take the prompt of image 3 and make it with another model”, or ask “how many are left?” and “do the clip first”.</p>
+  <p>For scripts and coding agents there is also <b>turbo</b>, a command line: Settings › Agents has the command that sets it up.</p>
+</section>
+
+<section>
+  <h2>Make images with Draw Things</h2>
+  <p>Turn on the API Server in Draw Things and it appears in the model picker. Over gRPC you can pick each of its models and use the LoRAs you downloaded there. <b>Settings › Apps</b> shows whether it answers.</p>
+</section>
+
+<section>
+  <h2>Ideogram 4.6</h2>
+  <p>A new model for posters, logos and signs whose words come out right, and for photos. It also edits a picture and leaves the rest of it exactly as it was. Free for personal use, and for commercial use below US$1M of yearly revenue.</p>
+</section>
+
+<section>
+  <h2>Start from a picture</h2>
+  <p>Z-Image Turbo, Qwen-Image and FLUX.2 Klein take a <b>Starting Image</b>: the new image keeps its layout and colors, and <b>Change</b> sets how far it may move away.</p>
+  <p>FLUX.2 Klein, FLUX 3 Image Klein, Ideogram 4.6 and Qwen-Image Edit now read several reference images: “the person from the first picture in the jacket from the second”. ⌘V pastes a picture into the box.</p>
+</section>
+
+<section>
+  <h2>Help with the prompt</h2>
+  <p><b>Describe</b>, next to a reference image or in the menu of an image in the history, writes the prompt that would make that picture again.</p>
+  <p>With LM Studio running, <b>Write</b>, next to Prompt, turns a few words in any language into a full prompt for the model you chose. ⌘Z brings your words back.</p>
+</section>
+
+<section>
+  <h2>Also new</h2>
+  <ul>
+    <li><b>Up to three LoRAs together</b>, a person and a style for instance, each with its own strength; MOSS-Image takes LoRAs too.</li>
+    <li><b>Before and after:</b> compare an edit or an upscale with the picture it came from (⌥⌘C) and drag the line across it.</li>
+    <li><b>Favorites and search:</b> star the results you want to find again (⌘D), and search the history by prompt, model, LoRA or number.</li>
+    <li><b>Bigger clips:</b> 1080p, 1440p and 4K for LTX, experimental and slow, and a size of your own.</li>
+    <li><b>A light appearance</b>, in Settings › General.</li>
+    <li><b>Sturdier downloads:</b> every file is checked against Hugging Face’s own fingerprint of it.</li>
+  </ul>
+</section>
+
+<footer>
+  <a href="https://github.com/rinste/turbo-mlx/releases">All release notes</a> · <a href="https://github.com/rinste/turbo-mlx">Turbo MLX on GitHub</a>
+</footer>
+
+<!-- END -->
+</body>
+</html>

@@ -4,7 +4,7 @@ import MLX
 /// The worker behind the JSON protocol: keeps one model loaded, generates images with phases,
 /// progress and timings, and answers `load`, `cancel` and `unload` like `turbo_worker.py`.
 public final class Engine {
-    public static let version = "0.4"
+    public static let version = "0.5"
     public static let mlxSwiftVersion = "0.32.3"
     /// Families this engine implements, as the app names them.
     public static var families: [String] { FamilyLoader.families }
@@ -130,18 +130,30 @@ public final class Engine {
             }
             model.promptsEncoded()
 
-            let request = FamilyRequest(
+            var request = FamilyRequest(
                 prompt: params.prompt, negativePrompt: negativePrompt, seed: params.seed, width: params.width, height: params.height,
                 steps: params.steps, guidance: params.guidance, flattenAlpha: params.flattenAlpha ?? false,
                 frames: params.frames, fps: params.fps, imagePaths: params.imagePaths,
                 upscale: params.upscale, softness: params.softness,
                 halfPrecision: params.precision == "bf16"
             )
+            // Only the families whose loop can start from a picture take a strength.
+            if model is ImageToImageFamily {
+                request.imageStrength = params.imageStrength.flatMap { $0 > 0 && !params.imagePaths.isEmpty ? $0 : nil }
+            }
+            // The steps the loop runs: an image that starts from a picture skips the first ones.
+            let denoisingSteps = params.steps - ImageToImage.startStep(steps: params.steps, strength: request.imageStrength)
             if let video = model as? VideoFamilyModel {
                 var request = request
                 request.autoDuration = params.autoDuration ?? false
                 request.quality = params.quality ?? false
                 request.lastImagePath = params.lastImage
+                request.keyframes = params.keyframes ?? []
+                request.referenceVideo = params.referenceVideo
+                request.secondPass = params.secondPass ?? "none"
+                request.retake = params.retake
+                request.extend = params.extend
+                request.speed = params.speed
                 try generateVideo(video, request: request, id: id, spec: spec, params: params, started: started)
                 return
             }
@@ -149,7 +161,7 @@ public final class Engine {
                 switch phase {
                 case .denoising:
                     mark("denoise_start")
-                    emitter.emit("phase", ["id": id, "phase": "denoising", "total": params.steps])
+                    emitter.emit("phase", ["id": id, "phase": "denoising", "total": denoisingSteps])
                 case .decoding:
                     mark("denoise_end")
                     emitter.emit("phase", ["id": id, "phase": "decoding"])
@@ -195,6 +207,7 @@ public final class Engine {
                 metadata["loras"] = loras.map { ["name": $0.name, "scale": $0.scale] as [String: Any] }
             }
             if request.halfPrecision { metadata["precision"] = "bf16" }
+            if let strength = request.imageStrength { metadata["image_strength"] = strength }
             try ImageOutput.writePNG(image.pixels, to: output, source: source, metadata: metadata)
             mark("save_end")
 
@@ -229,8 +242,19 @@ public final class Engine {
         // A length left to the model is settled now that the prompt is encoded, and reported with
         // the first step so the app can plan the clip it will get.
         var request = request
+        // A run on a clip plays at the clip's frame rate unless asked otherwise.
+        if let clip = request.referenceVideo?.path ?? request.retake?.path ?? request.extend?.path {
+            request.autoDuration = false
+            if request.fps == nil { request.fps = try LTXVideoSource(path: clip).fps }
+        }
+        let asked = request.frames
         request.frames = try model.resolvedFrames(request)
         request.autoDuration = false
+        // The keyframes, given on the clip asked for, on the clip it will be: from its end when
+        // negative, moved in proportion when the model picked another length.
+        if !request.keyframes.isEmpty {
+            request.keyframes = try LTXKeyframes.resolved(request.keyframes, frames: request.frames ?? 121, asked: asked)
+        }
         let totalSteps = model.totalSteps(request)
         // A clip stopped or failed halfway leaves no partial MP4 behind.
         var clip: GeneratedClip?
@@ -257,6 +281,7 @@ public final class Engine {
             isCancelled: { [self] in isCancelled(id) },
             audio: { samples, rate in sound = (samples, rate) },
             frames: { frames in
+                let frames = try VideoOutput.crop(frames: frames, width: params.videoWidth, height: params.videoHeight)
                 if writer == nil {
                     writer = try VideoOutput(url: output, width: frames.shape[2], height: frames.shape[1],
                                              fps: request.fps ?? 24, audio: sound.samples, sampleRate: sound.rate)
@@ -268,7 +293,8 @@ public final class Engine {
 
         emitter.emit("phase", ["id": id, "phase": "encoding_video"])
         guard let writer, let clip else { throw VideoOutput.OutputError.cannotWrite("no frames were decoded") }
-        let inputs = params.imagePaths + (params.lastImage.map { [$0] } ?? [])
+        let clips = [request.referenceVideo?.path, request.retake?.path, request.extend?.path].compactMap { $0 }
+        let inputs = params.imagePaths + request.keyframes.map(\.path) + (params.lastImage.map { [$0] } ?? []) + clips
         let source = Provenance.sourceType(inputs: inputs.map { URL(fileURLWithPath: $0) })
         do {
             try writer.finish()
@@ -305,8 +331,8 @@ public final class Engine {
             "path": params.output,
             "poster": poster.path,
             "seed": params.seed,
-            "width": clip.width,
-            "height": clip.height,
+            "width": writer.width,
+            "height": writer.height,
             "frames": writer.frameCount,
             "fps": clip.fps,
             "seconds": (Date().timeIntervalSince(started) * 100).rounded() / 100,
@@ -459,6 +485,76 @@ public final class Engine {
         request.duration = params.duration
         request.negativePrompt = params.negativePrompt.flatMap { $0.isEmpty ? nil : $0 }
         return request
+    }
+
+    // MARK: Describe Image
+
+    /// What a description takes at most, the describer's weights (5.7 GB) included: it peaked at 6.5 to 7.1 GB, the
+    /// picture's 256 to 1280 tokens and the text's 300 at most.
+    static let describerPeak = 7 << 30
+
+    /// A text-to-image prompt describing the picture at `imagePath`, by Qwen2.5-VL from the pack `spec` names
+    /// (`Qwen25VLDescriber`). Phases `loading` (the describer), `encoding` (the picture and the prompt read) and
+    /// `writing`; `text` events with the description so far as it grows; `done` with the `text`, the `tokens` written,
+    /// the seconds, the peak and the timings `load`, `read` and `write`; `failed` or `cancelled` otherwise. Commands
+    /// run one at a time, so a description asked for during a generation waits for it, and the next generation waits
+    /// for the description. The describer is loaded for each one and released after it. The image model stays loaded
+    /// beside it, unless the two would not fit in the GPU's working set: then it goes first (`unloaded`), and the next
+    /// generation loads it again.
+    public func describe(id: String, spec: ModelSpec, imagePath: String) {
+        let started = Date()
+        let wired = WiredAllowance.begin()
+        defer {
+            wired?.end()
+            forget(id)
+            Memory.clearCache()
+        }
+        do {
+            Memory.peakMemory = 0
+            if isCancelled(id) { throw GenerationError.cancelled }
+            guard spec.family == Qwen25VLDescriber.family else { throw EngineError.unsupportedFamily(spec.family) }
+            let picture = try Qwen25VLPicture(path: imagePath)
+            Memory.clearCache()
+            if loaded != nil, let budget = GPU.maxRecommendedWorkingSetBytes(), Memory.activeMemory + Self.describerPeak > budget {
+                emitter.log("[turbo] the image model makes way for the describer")
+                unload()
+            }
+            emitter.emit("phase", ["id": id, "phase": "loading"])
+            let describer = try Qwen25VLDescriber(folder: URL(fileURLWithPath: spec.path))
+            let read = Date()
+            if isCancelled(id) { throw GenerationError.cancelled }
+            emitter.emit("phase", ["id": id, "phase": "encoding"])
+            var write: Date?
+            let description = try describer.describe(
+                picture,
+                writing: { [self] in
+                    write = Date()
+                    emitter.emit("phase", ["id": id, "phase": "writing"])
+                },
+                text: { [self] text in emitter.emit("text", ["id": id, "text": text]) },
+                isCancelled: { [self] in isCancelled(id) }
+            )
+            let finished = Date()
+            let writing = write ?? finished
+            let timings = [
+                "load": read.timeIntervalSince(started), "read": writing.timeIntervalSince(read), "write": finished.timeIntervalSince(writing),
+            ].mapValues { ($0 * 100).rounded() / 100 }
+            emitter.log("[turbo] described " + timings.map { "\($0.key) \(String(format: "%.1f", $0.value))s" }.sorted().joined(separator: " · ")
+                        + " · \(description.pictureTokens) picture tokens, \(description.tokens.count) written")
+            emitter.emit("done", [
+                "id": id,
+                "text": description.text,
+                "tokens": description.tokens.count,
+                "seconds": (finished.timeIntervalSince(started) * 100).rounded() / 100,
+                "peak_memory": Memory.peakMemory,
+                "timings": timings,
+            ])
+        } catch GenerationError.cancelled {
+            emitter.emit("cancelled", ["id": id])
+        } catch {
+            emitter.log("[turbo] \(error)")
+            emitter.emit("failed", ["id": id, "message": error.localizedDescription])
+        }
     }
 
     // MARK: LoRAs

@@ -12,11 +12,13 @@
 #
 # To publish a version: raise MARKETING_VERSION and CURRENT_PROJECT_VERSION in the project (Sparkle
 # compares build numbers, so the second must grow with every release; the script checks it against
-# the published one), run `swift scripts/make-acknowledgements.swift` if dependencies changed, run
+# the published one), the same version in TurboCLI.version and the plugin's manifests (`swift test`
+# in Engine names those left behind), run `swift scripts/make-acknowledgements.swift` if dependencies changed, write
+# the version's news in TurboMLX/Models/News.swift (the What's New sheet: they ship in the app), run
 # this script and attach both files to a GitHub release tagged with the same version (v1.1 for
 # 1.1), not a pre-release. Publishing it is what ships the update: the app reads the appcast.xml
 # of the latest release. Signing the feed uses Sparkle's private key in the keychain (made once
-# by generate_keys; keep a copy of it, see README).
+# by generate_keys; keep a copy of it, see AGENTS.md).
 set -euo pipefail
 
 cd "${0:A:h}/.."
@@ -50,6 +52,11 @@ xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null || {
   print -u2 "  xcrun notarytool store-credentials $PROFILE --team-id $TEAM_ID"
   exit 1
 }
+
+# The What's New sheet opens by itself after an update only for news not seen yet.
+NEWS=$(sed -nE 's/^ *static let version = "([^"]+)".*/\1/p' TurboMLX/Models/News.swift)
+MARKETING=$(sed -nE 's/.*MARKETING_VERSION = ([^;]+);.*/\1/p' TurboMLX.xcodeproj/project.pbxproj | head -1)
+[[ "$NEWS" == "$MARKETING" ]] || print -u2 "Note: the news in the app are still those of $NEWS, so $MARKETING opens no What's New sheet to those who have seen them. To tell its own, write them in TurboMLX/Models/News.swift and start again."
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -88,6 +95,33 @@ codesign -dvv "$APP/Contents/MacOS/turbo-engine" 2>&1 | grep -E "Authority=Devel
 # The app is sandboxed: it can start the engine only if the engine inherits its sandbox.
 codesign -d --entitlements - "$APP/Contents/MacOS/turbo-engine" 2>/dev/null | grep -q "com.apple.security.inherit" || {
   print -u2 "turbo-engine is not signed with Engine/turbo-engine.entitlements: the sandboxed app could not start it"
+  exit 1
+}
+# The agents' MCP helper runs outside the sandbox, started by the agent: no entitlements at all.
+[[ -x "$APP/Contents/MacOS/turbo-mlx-mcp" ]] || {
+  print -u2 "turbo-mlx-mcp is missing from the app: the Embed turbo-engine phase failed, see the archive log"
+  exit 1
+}
+if codesign -d --entitlements - "$APP/Contents/MacOS/turbo-mlx-mcp" 2>/dev/null | grep -q "com.apple.security"; then
+  print -u2 "turbo-mlx-mcp is signed with entitlements: started by an agent, a sandboxed one would quit at once"
+  exit 1
+fi
+
+# The command-line tool: beside the engine, signed for notarization, and without the sandbox (a
+# shell cannot start a tool that inherits one).
+[[ -x "$APP/Contents/MacOS/turbo" ]] || {
+  print -u2 "turbo is missing from the app: the Embed turbo-engine phase failed, see the archive log"
+  exit 1
+}
+codesign -dvv "$APP/Contents/MacOS/turbo" 2>&1 | grep -E "Authority=Developer ID|flags"
+if codesign -d --entitlements - "$APP/Contents/MacOS/turbo" 2>/dev/null | grep -qE "app-sandbox|security.inherit"; then
+  print -u2 "turbo is signed with the sandbox's entitlements: it would not run from a terminal"
+  exit 1
+fi
+"$APP/Contents/MacOS/turbo" --version || { print -u2 "turbo does not run"; exit 1 }
+# TurboCLI.version is written by hand; PluginManifestTests then asks the same of the plugin's manifests.
+[[ "$("$APP/Contents/MacOS/turbo" --version)" == "turbo $VERSION "* ]] || {
+  print -u2 "turbo does not say it is $VERSION: raise TurboCLI.version and the plugin's manifests"
   exit 1
 }
 

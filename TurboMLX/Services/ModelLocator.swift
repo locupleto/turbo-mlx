@@ -4,8 +4,14 @@ import Foundation
 /// and local folders.
 nonisolated struct ModelLocator: Sendable {
     /// The hub cache of the models folder (`ModelFolder`): by default the one the huggingface CLI,
-    /// mflux and other tools share, or the sealed build's in its container.
-    var hubCache: URL { ModelFolder.hubCache }
+    /// mflux and other tools share, or the sealed build's in its container. The command-line tool
+    /// names its own: it runs outside the sandbox, where the app's bookmark does not open.
+    var hubCache: URL { customHub ?? ModelFolder.hubCache }
+    private let customHub: URL?
+
+    init(hubCache: URL? = nil) {
+        customHub = hubCache
+    }
 
     /// The folder holding a complete copy of the model, or nil if it still has to be downloaded.
     /// A family with a companion checkpoint (LTX-2's text encoder) needs that one too.
@@ -17,6 +23,9 @@ nonisolated struct ModelLocator: Sendable {
             return Self.isComplete(url, family: model.family) ? url : nil
         case .huggingFace(let repo):
             return snapshot(of: repo, preferring: model.revision) { Self.isComplete($0, family: model.family) }
+        // Draw Things' models are in Draw Things.
+        case .drawThings:
+            return nil
         }
     }
 
@@ -24,6 +33,11 @@ nonisolated struct ModelLocator: Sendable {
     func companionLocation(of model: ModelDescriptor) -> URL? {
         guard let companion = model.family.companion else { return nil }
         return snapshot(of: companion.repo, preferring: companion.revision) { Self.hasFiles(companion.requiredFiles, in: $0) }
+    }
+
+    /// A helper model's folder (Describe Image's describer), when it is complete.
+    func location(of helper: ModelFamily.Companion) -> URL? {
+        snapshot(of: helper.repo, preferring: helper.revision) { Self.hasFiles(helper.requiredFiles, in: $0) }
     }
 
     /// The complete snapshot of the commit the catalog checked, or else the newest complete one

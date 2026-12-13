@@ -1,5 +1,4 @@
 import Foundation
-import ImageIO
 
 /// How long a generation should take on this Mac, for the Generate button. It follows the finished
 /// generations of the same model in the history; a model not used yet gets the times measured on an
@@ -21,8 +20,8 @@ enum TimeEstimate {
     }
 
     static func plan(model: ModelDescriptor, request: GenerationRequest, history: [HistoryItem], models: [ModelDescriptor]) -> Plan {
-        let work = Work(model: model, size: request.size, steps: request.steps, guidance: request.guidance, frames: request.frames,
-                        reference: request.referenceImage, lastFrame: request.lastFrameImage != nil, quality: request.quality == true,
+        let work = Work(model: model, size: request.size, steps: request.denoisingSteps, guidance: request.guidance, frames: request.frames,
+                        references: request.editedPictures, lastFrame: request.lastFrameImage != nil, quality: request.quality == true,
                         gaussians: request.numGaussians, songSeconds: request.duration)
         let byID = Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let (rates, _) = rates(for: model, work: work, lowMemory: request.lowMemory, halfPrecision: request.halfPrecision ?? false,
@@ -36,11 +35,11 @@ enum TimeEstimate {
 
     /// `count` generations with these settings, after loading the model if it is not in memory.
     static func estimate(
-        model: ModelDescriptor, size: PixelSize, steps: Int, guidance: Double, frames: Int?, reference: String?, lastFrame: Bool = false,
+        model: ModelDescriptor, size: PixelSize, steps: Int, guidance: Double, frames: Int?, references: [String], lastFrame: Bool = false,
         lowMemory: Bool, halfPrecision: Bool, quality: Bool = false, gaussians: Int? = nil, songSeconds: Double? = nil, count: Int,
         isLoaded: Bool, history: [HistoryItem], models: [ModelDescriptor]
     ) -> Result {
-        let work = Work(model: model, size: size, steps: steps, guidance: guidance, frames: frames, reference: reference,
+        let work = Work(model: model, size: size, steps: steps, guidance: guidance, frames: frames, references: references,
                         lastFrame: lastFrame, quality: quality, gaussians: gaussians, songSeconds: songSeconds)
         let byID = Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let (rates, isFromHistory) = rates(for: model, work: work, lowMemory: lowMemory, halfPrecision: halfPrecision,
@@ -62,9 +61,11 @@ enum TimeEstimate {
 
         var denoise: Double { stepUnits.reduce(0, +) }
 
-        init(model: ModelDescriptor, size: PixelSize, steps: Int, guidance: Double, frames: Int?, reference: String?,
+        init(model: ModelDescriptor, size: PixelSize, steps: Int, guidance: Double, frames: Int?, references: [String],
              lastFrame: Bool = false, quality: Bool = false, gaussians: Int? = nil, songSeconds: Double? = nil) {
-            let pixels = Double(size.width * size.height)
+            // A clip is made at sides of 64, larger than what is kept of it.
+            let made = model.family.media == .video ? size.ltxRenderSize : size
+            let pixels = Double(made.width * made.height)
             cfg = model.supportsGuidance && guidance > 1
             if model.family.media == .audio, !model.family.isSong {
                 // A sound effect: every step runs the DiT over the whole 30 s of latents (twice with guidance); the decode
@@ -102,12 +103,12 @@ enum TimeEstimate {
                 stepUnits = [pixels / 256 / 1000]
                 decode = pixels / 1_000_000
             } else {
-                // 16 × 16 pixels per token; FLUX.2 Klein reads a reference image's tokens in every pass
-                // too, and Qwen-Image Edit its picture's, encoded at about the image's size.
+                // 16 × 16 pixels per token; FLUX.2 Klein reads its reference images' tokens in every
+                // pass too, FLUX 3 a single picture whole and several as Klein does, and Qwen-Image
+                // Edit each picture's, encoded at about the image's size; Ideogram's, 32 × 32 pixels each.
                 let referenceTokens = switch model.family {
-                case .flux2Klein: Double(TimeEstimate.referenceTokens(reference))
-                case .flux3Klein: Double(TimeEstimate.flux3ReferenceTokens(reference))
-                case .qwenImageEdit: pixels / 256
+                case .flux2Klein, .flux3Klein, .qwenImageEdit, .ideogram46:
+                    TimeEstimate.tokens(of: references, family: model.family, size: size)
                 default: 0.0
                 }
                 stepUnits = Array(repeating: (cfg ? 2 : 1) * Self.attended(pixels / 256 + referenceTokens) / 1000, count: max(steps, 0))
@@ -153,6 +154,9 @@ enum TimeEstimate {
         // unit), decodes 0.3 / 1.0 s; reading the prompt 1.4 s. Its weights are read and quantized
         // when first used, and with Save memory the transformer again after a new prompt (~14 s).
         case .mossImage: Rates(denoise: 2.2, decode: 1, fixed: 1.5, load: 12)
+        // 12 steps at 512 / 1024 px in 42 and 174 s (3.24 and 3.03 s a unit), an edit at 640 × 512 in 64 (3.13);
+        // decodes 0.3 / 1.5 s, reading the prompt half a second (12 December 2026).
+        case .ideogram46: Rates(denoise: 3.1, decode: 1.4, fixed: 0.8, load: 5)
         case .zImageTurbo: Rates(denoise: 2.5, decode: 1, fixed: 0.5, load: 3)
         // With CFG, Ming-Image takes three times as long, not two.
         case .ming: Rates(denoise: cfg ? 3.55 : 2.3, decode: 2, fixed: 1.3, load: 5)
@@ -182,6 +186,8 @@ enum TimeEstimate {
         // 100 guided steps on the 30 s of latents in 157–164 s whatever the length (0.8 s a pass); decoding 10 s in
         // 1.1 s, 30 s in 2.5 s; reading the prompt 0.1 s (2 November 2026).
         case .mossSoundEffect: Rates(denoise: 0.81, decode: 0.9, fixed: 0.3, load: 3)
+        // Not estimated: Draw Things' times depend on its own model and settings (the Generate button shows none).
+        case .drawThings: Rates(denoise: 0, decode: 0, fixed: 0, load: 0)
         }
     }
 
@@ -199,8 +205,8 @@ enum TimeEstimate {
         init?(_ item: HistoryItem, model: ModelDescriptor) {
             let request = item.request
             guard let timings = item.timings, let denoise = timings["denoise"], denoise > 0 else { return nil }
-            work = Work(model: model, size: request.size, steps: request.steps, guidance: request.guidance, frames: request.frames,
-                        reference: request.referenceImage, lastFrame: request.lastFrameImage != nil, quality: request.quality == true,
+            work = Work(model: model, size: request.size, steps: request.denoisingSteps, guidance: request.guidance, frames: request.frames,
+                        references: request.editedPictures, lastFrame: request.lastFrameImage != nil, quality: request.quality == true,
                         gaussians: request.numGaussians, songSeconds: request.duration)
             guard work.denoise > 0, work.decode > 0 else { return nil }
             self.denoise = denoise
@@ -265,43 +271,11 @@ enum TimeEstimate {
         return 1 / (size * perCore)
     }()
 
-    /// The tokens a reference image adds to each of FLUX.2 Klein's passes, as the engine encodes it
-    /// (`KleinReference`): in its own proportions at most about a megapixel, sides cut to multiples of
-    /// 16, a token per 16 × 16 pixels. Read from the file's header once per picture.
-    static func referenceTokens(_ name: String?) -> Int {
-        guard let name else { return 0 }
-        if let known = referenceTokenCounts[name] { return known }
-        var tokens = 0
-        if let source = CGImageSourceCreateWithURL(HistoryStore.referenceURL(name) as CFURL, nil),
-           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int {
-            let scale = min(1, (1_048_576 / Double(width * height)).squareRoot())
-            tokens = (Int((Double(width) * scale).rounded()) / 16) * (Int((Double(height) * scale).rounded()) / 16)
-        }
-        referenceTokenCounts[name] = tokens
-        return tokens
+    /// The tokens `references`, files of the references folder, add to each pass of a family that reads
+    /// several, for an image of `size`.
+    static func tokens(of references: [String], family: ModelFamily, size: PixelSize) -> Double {
+        ReferenceTokens.count(of: references.map(ReferencePicture.sizeOrEmpty), family: family, size: size)
     }
-
-    private static var referenceTokenCounts: [String: Int] = [:]
-
-    /// FLUX 3 reads a single picture whole, on a canvas of up to 4 MP (`Flux3References`): its
-    /// tokens, from the PNG's header.
-    static func flux3ReferenceTokens(_ name: String?) -> Int {
-        guard let name else { return 0 }
-        if let known = flux3ReferenceTokenCounts[name] { return known }
-        var tokens = 0
-        if let source = CGImageSourceCreateWithURL(HistoryStore.referenceURL(name) as CFURL, nil),
-           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int {
-            let scale = min(1, (4_194_304 / Double(width * height)).squareRoot(), 4096 / Double(max(width, height)))
-            func canvas(_ side: Int) -> Int { min(4096, max(64, (Int((Double(side) * scale).rounded()) + 15) / 16 * 16)) }
-            tokens = (canvas(width) / 16) * (canvas(height) / 16)
-        }
-        flux3ReferenceTokenCounts[name] = tokens
-        return tokens
-    }
-
-    private static var flux3ReferenceTokenCounts: [String: Int] = [:]
 
     private static func median(_ values: [Double]) -> Double? {
         guard !values.isEmpty else { return nil }

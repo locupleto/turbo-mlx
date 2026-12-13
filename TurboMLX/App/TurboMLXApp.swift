@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Writing to a worker that just died must fail with an error, not kill the app.
         signal(SIGPIPE, SIG_IGN)
+        // Before the windows open, so none shows in the other appearance first.
+        AppAppearance.current.apply()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -80,8 +82,16 @@ struct TurboMLXApp: App {
 
 private struct GenerationCommands: Commands {
     let model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("What’s New…") {
+                // It is a sheet of the main window, which may be closed while another is open.
+                openWindow(id: WindowID.main)
+                model.showsNews = true
+            }
+        }
         #if !SEALED
         CommandGroup(after: .appInfo) {
             Button("Check for Updates…") { model.updater.checkForUpdates() }
@@ -114,6 +124,12 @@ private struct GenerationCommands: Commands {
                 if let item { NSWorkspace.shared.activateFileViewerSelecting([model.url(for: item)]) }
             }
             .disabled(item == nil)
+            // Safari's and Preview's shortcut for a bookmark.
+            Button(item?.isFavorite == true ? "Remove from Favorites" : "Add to Favorites") {
+                if let item { model.toggleFavorite(item) }
+            }
+            .keyboardShortcut("d", modifiers: .command)
+            .disabled(item == nil)
 
             Divider()
 
@@ -129,9 +145,11 @@ private struct GenerationCommands: Commands {
     }
 }
 
-/// View menu, with Preview's shortcuts.
+/// View menu, with Preview's shortcuts, and the comparison of an image with the picture it was
+/// made from.
 private struct ZoomCommands: Commands {
     @FocusedValue(\.imageZoom) private var zoom
+    @FocusedBinding(\.imageComparison) private var isComparing
 
     var body: some Commands {
         CommandGroup(after: .toolbar) {
@@ -147,6 +165,13 @@ private struct ZoomCommands: Commands {
             Button("Zoom Out") { zoom?.zoomOut() }
                 .keyboardShortcut("-")
                 .disabled(zoom?.isZoomedIn != true)
+
+            Divider()
+
+            // An edit or an upscale, with the picture it came from.
+            Toggle("Compare with Original", isOn: Binding(get: { isComparing == true }, set: { isComparing = $0 }))
+                .keyboardShortcut("c", modifiers: [.command, .option])
+                .disabled(isComparing == nil)
         }
     }
 }

@@ -27,6 +27,8 @@ nonisolated struct WorkerEvent: Decodable, Sendable {
     /// Seconds per phase of a finished image: load, encode, denoise, decode, save.
     var timings: [String: Double]?
     var message: String?
+    /// A picture's description: so far in "text", whole in "done".
+    var text: String?
     // "ready"
     var engine: String?
     var mlx: String?
@@ -66,6 +68,8 @@ nonisolated enum WorkerCommand: Sendable {
                   output: URL, upcomingPrompts: [String], preview: Bool)
     /// Loads the model ahead of its first image.
     case load(model: ModelDescriptor, modelPath: String, textEncoderPath: String?, lowMemory: Bool)
+    /// Describes the picture at `image` with the describer at `describerPath` (Describe Image); cancelled by its ID.
+    case describe(id: UUID, describerPath: String, image: URL)
     case cancel(jobID: UUID)
     case unload
     case shutdown
@@ -95,6 +99,8 @@ nonisolated enum WorkerCommand: Sendable {
             ]
         case let .load(model, modelPath, textEncoderPath, lowMemory):
             ["cmd": "load", "model": Self.modelObject(model, path: modelPath, textEncoderPath: textEncoderPath, lowMemory: lowMemory)]
+        case let .describe(id, describerPath, image):
+            ["cmd": "describe", "id": id.uuidString, "model": ["family": "qwen2.5-vl", "path": describerPath], "image": image.path]
         case let .cancel(jobID):
             ["cmd": "cancel", "id": jobID.uuidString]
         case .unload:
@@ -119,11 +125,21 @@ nonisolated enum WorkerCommand: Sendable {
             "upcoming_prompts": upcomingPrompts,
         ]
         if let negativePrompt = request.negativePrompt { params["negative_prompt"] = negativePrompt }
-        if let frames = request.frames { params["frames"] = frames }
+        if let frames = request.frames {
+            params["frames"] = frames
+            let renderSize = request.size.ltxRenderSize
+            if renderSize != request.size {
+                params["width"] = renderSize.width
+                params["height"] = renderSize.height
+                params["video_width"] = request.size.width
+                params["video_height"] = request.size.height
+            }
+        }
         if let fps = request.fps { params["fps"] = Double(fps) }
         if request.autoDuration == true { params["auto_duration"] = true }
         if let upscale = request.upscale { params["upscale"] = upscale }
         if let softness = request.softness { params["softness"] = softness }
+        if let strength = request.imageStrength { params["image_strength"] = strength }
         if request.halfPrecision == true { params["precision"] = "bf16" }
         if preview { params["preview"] = true }
         if request.quality == true { params["quality"] = true }
@@ -140,6 +156,9 @@ nonisolated enum WorkerCommand: Sendable {
             let url = HistoryStore.referenceURL(reference)
             if FileManager.default.fileExists(atPath: url.path) { params["image"] = url.path }
         }
+        // Several pictures go in order as "images", which the engine takes over "image".
+        let pictures = request.referenceImages.map(HistoryStore.referenceURL).filter { FileManager.default.fileExists(atPath: $0.path) }
+        if pictures.count > 1 { params["images"] = pictures.map(\.path) }
         if let lastFrame = request.lastFrameImage {
             let url = HistoryStore.referenceURL(lastFrame)
             if FileManager.default.fileExists(atPath: url.path) { params["last_image"] = url.path }
